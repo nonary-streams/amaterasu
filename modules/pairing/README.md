@@ -195,15 +195,17 @@ transport result tracking is released with the SDK's ephemeral-result helper.
 The pipeline checks that the parent request is active before applying a loaded
 operation. Cancellation can still race a subsequent mutation: a completed phase
 may be consumed or a final pairing may be committed even when response delivery
-fails. Clients must restart a lost transcript and administrators can inspect and
-unpair committed certificates; the service does not fabricate durable idempotency.
-Transport and state errors are reduced to fixed codes without secret text.
+fails. Clients must restart a lost transcript. An already paired certificate can
+complete a fresh PIN and proof exchange to recover a lost server pin. That exchange
+reuses the existing client record and fails if that pairing is revoked before
+completion. Transport and state errors are reduced to fixed codes without secret
+text.
 
 Replies on failure use `{"ok":false,"paired":0,"code":"..."}`. Codes include
 `invalid_request`, `invalid_service`, `forbidden`, `not_initialized`,
 `already_initialized`, `invalid_identity`, `invalid_certificate`, `identity_failure`,
 `entropy_unavailable`, `signature_failure`, `pairing_failed`, `invalid_phase`,
-`pairing_not_found`, `pairing_busy`, `rate_limited`, `already_paired`, `not_paired`,
+`pairing_not_found`, `pairing_busy`, `rate_limited`, `not_paired`,
 `client_limit`, `resource_limit`, `invalid_state`, `state_unavailable`,
 `clock_failure`, `deadline_exceeded`, and `request_ended`.
 

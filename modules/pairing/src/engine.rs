@@ -298,13 +298,11 @@ impl Engine {
             return Err("pairing_busy");
         }
         let certificate = crypto::parse_certificate(&pem, Some(now))?;
-        if document
+        let previously_paired_at = document
             .clients
             .iter()
-            .any(|client| client.certificate_id == certificate.fingerprint)
-        {
-            return Err("already_paired");
-        }
+            .find(|client| client.certificate_id == certificate.fingerprint)
+            .map(|client| client.paired_at);
         let salt: [u8; 16] = crypto::unhex(&salt)?
             .try_into()
             .map_err(|_| "invalid_request")?;
@@ -326,6 +324,7 @@ impl Engine {
                 },
                 salt,
                 expires_at,
+                previously_paired_at,
                 phase: Phase::AwaitingPin,
             },
         );
@@ -381,19 +380,28 @@ impl Engine {
         mut document: Document,
         now: u64,
     ) -> Result<Change, &'static str> {
-        let mut client = self.take_owned(caller, &id)?.finish(proof, now)?;
+        let pending = self.take_owned(caller, &id)?;
+        let previously_paired_at = pending.previously_paired_at;
+        let mut client = pending.finish(proof, now)?;
+        let existing = document
+            .clients
+            .iter()
+            .find(|existing| existing.certificate_id == client.certificate_id);
+        let response = json!({"ok":true,"paired":1,"certificate_id":client.certificate_id});
+        if let Some(paired_at) = previously_paired_at {
+            // A client can recover its server pin, but this exchange cannot
+            // overwrite its existing policy or restore a revoked pairing.
+            if existing.is_none_or(|existing| existing.paired_at != paired_at) {
+                return Err("not_paired");
+            }
+            return Ok(Change::Read(response));
+        }
+        if document.clients.len() >= MAX_CLIENTS || existing.is_some() {
+            return Err("client_limit");
+        }
         if !document.clients.is_empty() {
             client.permissions = ClientPermissions::subsequent_client();
         }
-        if document.clients.len() >= MAX_CLIENTS
-            || document
-                .clients
-                .iter()
-                .any(|existing| existing.certificate_id == client.certificate_id)
-        {
-            return Err("client_limit");
-        }
-        let response = json!({"ok":true,"paired":1,"certificate_id":client.certificate_id});
         document.clients.push(client);
         write(document, response, now)
     }

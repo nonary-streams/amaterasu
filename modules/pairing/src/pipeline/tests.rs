@@ -1327,6 +1327,96 @@ fn paired_native_client() -> (Pipeline, Harness, String) {
 }
 
 #[test]
+fn an_existing_certificate_can_complete_a_fresh_pairing_without_overwriting_its_record() {
+    let (mut pipeline, mut state, certificate_id) = paired_native_client();
+    let id = begin(&mut state, &mut pipeline, "reset-moonlight", now());
+    let pending = state.request(
+        &mut pipeline,
+        "nvhttp",
+        json!({"action":"get_server_cert","pairing_id":id}),
+        now(),
+    );
+    assert_eq!(pending, json!({"ok":true,"pending":true,"paired":0}));
+
+    let update = json!({
+        "action":"update_client_entitlements",
+        "certificate_id":certificate_id,
+        "expected_revision":state.revision,
+        "entitlements":["org.alpha/read"]
+    });
+    assert_eq!(
+        state.request(&mut pipeline, "console", update, now())["ok"],
+        true
+    );
+    let document = state.document.clone();
+    let revision = state.revision;
+    let writes = state.writes;
+
+    let client = exchange_with_name(
+        &mut state,
+        &mut pipeline,
+        &id,
+        "1234",
+        now(),
+        Some("New name"),
+    );
+    let finish = json!({
+        "action":"client_pairing_secret",
+        "pairing_id":id,
+        "clientpairingsecret":client.finish()
+    });
+    assert_eq!(
+        state.request(&mut pipeline, "nvhttp", finish.clone(), now()),
+        json!({"ok":true,"paired":1,"certificate_id":certificate_id})
+    );
+    assert_eq!(state.document, document);
+    assert_eq!(state.revision, revision);
+    assert_eq!(state.writes, writes);
+    assert_eq!(
+        state.request(&mut pipeline, "nvhttp", finish, now())["code"],
+        "pairing_not_found"
+    );
+}
+
+#[test]
+fn a_known_certificate_still_needs_the_correct_pin_and_cannot_restore_revoked_trust() {
+    let (mut pipeline, mut state, certificate_id) = paired_native_client();
+    let id = begin(&mut state, &mut pipeline, "wrong-pin", now());
+    let client = exchange(&mut state, &mut pipeline, &id, "0000", now());
+    let finish = json!({
+        "action":"client_pairing_secret",
+        "pairing_id":id,
+        "clientpairingsecret":client.finish()
+    });
+    let writes = state.writes;
+    assert_eq!(
+        state.request(&mut pipeline, "nvhttp", finish, now())["code"],
+        "pairing_failed"
+    );
+    assert_eq!(state.writes, writes);
+
+    let id = begin(&mut state, &mut pipeline, "revoked", now());
+    let client = exchange(&mut state, &mut pipeline, &id, "1234", now());
+    let revoked = state.request(
+        &mut pipeline,
+        "console",
+        json!({"action":"unpair","certificate_id":certificate_id}),
+        now(),
+    );
+    assert_eq!(revoked["ok"], true);
+    let finish = json!({
+        "action":"client_pairing_secret",
+        "pairing_id":id,
+        "clientpairingsecret":client.finish()
+    });
+    assert_eq!(
+        state.request(&mut pipeline, "nvhttp", finish, now())["code"],
+        "pairing_not_found"
+    );
+    assert_eq!(state.document.as_ref().unwrap()["clients"], json!([]));
+}
+
+#[test]
 fn client_configuration_cas_preserves_confirmed_trust_until_atomic_acknowledgement() {
     let (mut pipeline, mut harness, certificate_id) = paired_native_client();
     let client = crypto_certificate_der(CLIENT_CERT);

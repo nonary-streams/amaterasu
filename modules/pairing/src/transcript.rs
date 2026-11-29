@@ -27,6 +27,7 @@ pub struct Transcript {
     pub client: Client,
     pub salt: [u8; 16],
     pub expires_at: u64,
+    pub previously_paired_at: Option<u64>,
     pub phase: Phase,
 }
 
