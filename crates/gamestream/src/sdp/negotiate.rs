@@ -158,6 +158,10 @@ fn parse_with<T>(
         fec,
         client_feature_flags,
         capture_timing,
+        wire_attributes: original_attributes
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
         ignored_attributes,
         adjustments: Vec::new(),
     };

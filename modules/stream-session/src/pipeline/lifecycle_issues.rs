@@ -108,6 +108,18 @@ pub(super) fn step_label(step: Step) -> String {
 }
 
 impl Record {
+    pub(super) fn report_pending_hint_fallback(&mut self) {
+        if self.extension_hint_fallback_pending
+            && self
+                .start
+                .as_ref()
+                .is_some_and(|start| start.configuration.extension_profile.is_none())
+        {
+            self.extension_hint_fallback_pending = false;
+            self.report_extension_probe_fallback("invalid_extension_wire_budget_hint");
+        }
+    }
+
     #[track_caller]
     pub(super) fn report_extension_probe_fallback(&mut self, reason: &str) {
         let Some(operation) = self.config.rtsp_operation_id.clone() else {

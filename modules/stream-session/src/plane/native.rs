@@ -27,7 +27,7 @@ pub(super) fn probe_chain(
     route: &crate::model::ExtensionRoute,
     transport_stream: u64,
     config: &crate::model::PrepareConfig,
-) -> PlaneResult<VideoFramingLimits> {
+) -> PlaneResult<ExtensionProbe> {
     let _video = unsafe {
         amaterasu_module_sdk::video_framing::bind_video(runtime, &route.video_unit_service)
     }
@@ -43,11 +43,6 @@ pub(super) fn probe_chain(
         )
     }
     .map_err(|_| "native_binding_failed")?;
-    let id = |format: amaterasu_contracts::media_profile::FormatId| EncoderFormatId {
-        namespace_id: format.namespace_id,
-        value: format.value,
-        schema: format.schema,
-    };
     let request = VideoPlanSelectionV2 {
         base: VideoPlanSelection {
             size: size_of::<VideoPlanSelectionV2>() as u32,
@@ -57,8 +52,8 @@ pub(super) fn probe_chain(
             offer_id: u64::from(route.profile.wire_selector),
             source_id: route.source_id,
             config_generation: 1,
-            codec: id(route.profile.codec),
-            framing: id(route.profile.framing),
+            codec: encoder_format(route.profile.codec),
+            framing: encoder_format(route.profile.framing),
             clock_epoch: [1; 16],
             clock_origin_us: host_monotonic_micros().max(1),
             metadata_required: 0,
@@ -117,7 +112,23 @@ pub(super) fn probe_chain(
     {
         return Err("video_framer_probe_failed");
     }
-    Ok(limits)
+    // SAFETY: the framer is a live typed binding with at least the v2.1 prefix.
+    let wire_budget_supported =
+        unsafe { amaterasu_module_sdk::video_framing::supports_wire_budget(&framer) };
+    let wire_budget_hint = unsafe {
+        amaterasu_module_sdk::video_framing::probe_wire_budget_hint(
+            &framer,
+            request.base.codec,
+            request.base.framing,
+            &limits,
+        )
+    }
+    .map_err(|_| "invalid_extension_wire_budget_hint")?;
+    Ok(ExtensionProbe {
+        limits,
+        wire_budget_supported,
+        wire_budget_hint,
+    })
 }
 
 pub(super) struct NativeBackend {

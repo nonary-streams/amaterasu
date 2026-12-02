@@ -361,6 +361,8 @@ impl Controller {
             negotiated_color: None,
             negotiated_video: None,
             extension_offer: None,
+            extension_wire_budget_supported: false,
+            extension_wire_budget_hint: None,
             extension_announce: None,
             url,
             session_token,

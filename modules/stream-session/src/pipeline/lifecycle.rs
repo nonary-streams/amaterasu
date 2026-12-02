@@ -661,6 +661,11 @@ impl Pipeline {
     ) -> bool {
         if job.step == Step::ProbeExtensionSource {
             record.extension_checked = true;
+            let mut fallback_reason = if payload["ok"] != true {
+                safe_dependency_code(&payload)
+            } else {
+                "probe_unusable"
+            };
             if let Some(route) = &record.extension_route
                 && payload["ok"] == true
                 && payload["source_id"].as_u64() == Some(route.source_id)
@@ -669,20 +674,28 @@ impl Pipeline {
                 && let Some(media) = record.resources.get(&Resource::Media)
             {
                 record.extension_limits = match (operations.probe)(route, *media, &record.config) {
-                    Ok(limits) => Some(limits),
+                    Ok(probe) if route.requires_wire_budget && !probe.wire_budget_supported => {
+                        fallback_reason = "framer_wire_budget_unsupported";
+                        None
+                    }
+                    Ok(probe) => {
+                        record.extension_wire_budget_supported = probe.wire_budget_supported;
+                        record.extension_wire_budget_hint = probe.wire_budget_hint;
+                        Some(probe.limits)
+                    }
                     Err(code) => {
                         eprintln!("amaterasu extension downstream preflight rejected code={code}");
+                        fallback_reason = code;
                         None
                     }
                 };
             }
             if record.extension_limits.is_none() {
-                let reason = if payload["ok"] != true {
-                    safe_dependency_code(&payload)
+                if fallback_reason == "invalid_extension_wire_budget_hint" {
+                    record.extension_hint_fallback_pending = true;
                 } else {
-                    "probe_unusable"
-                };
-                record.report_extension_probe_fallback(reason);
+                    record.report_extension_probe_fallback(fallback_reason);
+                }
             }
             return self.deliver_success(record, job, now, send);
         }
@@ -942,6 +955,7 @@ impl Pipeline {
                 }
                 Step::StartLifecycle => {
                     record.state = State::Active;
+                    record.report_pending_hint_fallback();
                     record.history.activated(now);
                     self.record_pending_history_warnings(record);
                     if let Some(start) = &record.start {
@@ -1572,6 +1586,7 @@ impl Pipeline {
                     Ok(true)
                 } else {
                     record.state = State::Active;
+                    record.report_pending_hint_fallback();
                     record.history.activated(now);
                     self.record_pending_history_warnings(record);
                     if let Some(start) = &record.start {
@@ -1635,6 +1650,7 @@ impl Pipeline {
                     return Ok(true);
                 }
                 record.state = State::Active;
+                record.report_pending_hint_fallback();
                 record.history.activated(now);
                 self.record_pending_history_warnings(record);
                 if let Some(start) = &record.start {

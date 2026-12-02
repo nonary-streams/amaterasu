@@ -117,23 +117,48 @@ fn extension_offer_requires_source_and_downstream_probes_then_selects_the_planne
         fec_policy_flags: 0,
         reserved: 0,
     };
-    for (source_ok, downstream_ok, wrong_identity, expected_offer) in [
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
+    for (source_ok, downstream_ok, wrong_identity, required, expected_offer, wire_budget) in [
+        (false, true, false, false, false, None::<u32>),
+        (true, false, false, false, false, None),
+        (true, true, true, false, false, None),
+        (true, true, false, false, true, None),
+        (true, true, false, true, false, None),
+        (true, true, false, true, true, None),
+        (true, true, false, true, true, Some(45_000)),
     ] {
+        let profile = json!(route.profile);
         let mut host = Harness::new();
         host.pipeline.settings.allowed_principals = vec!["amaterasu.rtsp".into()];
-        host.pipeline.settings.extension_route = Some(route.clone());
+        let mut route = route.clone();
+        route.requires_wire_budget = required;
+        host.pipeline.settings.extension_route = Some(route);
         host.broker.extension_probe_supported = source_ok;
         if wrong_identity {
             host.broker.extension_probe_encoder_override =
                 Some(json!({"clsid":"sibling","friendly_name":"Source","hardware_url":null}));
         }
         host.extension_probe_limits = downstream_ok.then_some(limits);
+        host.extension_budget_response = (required && expected_offer).then_some(20_000_000);
         let mut request = prepare();
         request["stream_audio"] = json!(false);
+        if required && !expected_offer {
+            host.pipeline.enable_stream_issue_reports();
+            host.broker.history_available = true;
+            assert_eq!(
+                host.response_from(
+                    8,
+                    "amaterasu.nvhttp",
+                    json!({
+                        "action":"reserve_history_activity",
+                        "activity_id":"launch-7",
+                        "rtsp_operation_id":"launch-7",
+                    })
+                )["reserved"],
+                true
+            );
+            request["history_activity_id"] = json!("launch-7");
+            request["rtsp_operation_id"] = json!("launch-7");
+        }
         request["extension_probe"] = start(0)["configuration"]["configuration"].clone();
         let prepared = host.response_from(1, "amaterasu.rtsp", request);
         assert_eq!(!prepared["extension_profile"].is_null(), expected_offer);
@@ -142,7 +167,12 @@ fn extension_offer_requires_source_and_downstream_probes_then_selects_the_planne
         request["configuration"]["client_feature_flags"] = json!(0);
         request["configuration"]["configuration"]["extension_profile"] = profile.clone();
         request["configuration"]["configuration"]["color_mode"] = json!("bt601_limited");
-        let result = host.response_from(2, "amaterasu.rtsp", request);
+        if let Some(budget) = wire_budget {
+            request["configuration"]["extension_wire_bitrate_kbps"] = json!(budget);
+        } else if required && expected_offer {
+            request["configuration"]["configuration"]["bitrate"] = json!(8_000_000);
+        }
+        let result = host.response_from(2, "amaterasu.rtsp", request.clone());
         if expected_offer {
             assert_eq!(result["state"], "active");
             assert_eq!(host.plane.borrow().planned_planes, 1);
@@ -160,6 +190,17 @@ fn extension_offer_requires_source_and_downstream_probes_then_selects_the_planne
                 video.payload["configuration"]["color_mode"],
                 "bt601_limited"
             );
+            if wire_budget.is_some() {
+                assert_eq!(video.payload["configuration"]["bitrate"], 20_000_000);
+            } else if required {
+                assert_eq!(video.payload["configuration"]["bitrate"], 8_000_000);
+                let mut wire_request = request.clone();
+                wire_request["configuration"]["configuration"]["bitrate"] = json!(10_000_000);
+                wire_request["configuration"]["extension_wire_bitrate_kbps"] = json!(45_000);
+                let conflict = host.response_from(5, "amaterasu.rtsp", wire_request);
+                assert_eq!(conflict["code"], "start_conflict", "{conflict}");
+                assert!(host.extension_budget_requests.is_empty());
+            }
             assert!(
                 !host
                     .broker
@@ -167,6 +208,29 @@ fn extension_offer_requires_source_and_downstream_probes_then_selects_the_planne
                     .iter()
                     .any(|call| call.payload["action"] == "configure_video_format")
             );
+            if let Some(budget) = wire_budget {
+                assert_eq!(prepared["extension_wire_budget_supported"], true);
+                host.extension_budget_response = None;
+                let retry = host.response_from(3, "amaterasu.rtsp", request.clone());
+                assert_eq!(retry["state"], "active", "{retry}");
+                let mut mismatched = request.clone();
+                mismatched["configuration"]["extension_wire_bitrate_kbps"] = json!(budget + 1);
+                let conflict = host.response_from(4, "amaterasu.rtsp", mismatched);
+                assert_eq!(conflict["code"], "start_conflict", "{conflict}");
+                let mut stop_config =
+                    serde_json::from_value(request["configuration"].clone()).unwrap();
+                super::actions::validate_stop_configuration(
+                    true,
+                    &host.pipeline.records[&session],
+                    &mut stop_config,
+                )
+                .unwrap();
+                assert_eq!(stop_config.configuration.bitrate, 20_000_000);
+                assert_eq!(
+                    host.extension_budget_requests,
+                    [VideoWireBudgetRequest::new(budget, 60, 0)]
+                );
+            }
         } else {
             assert_eq!(result["code"], "extension_profile_not_offered");
             assert_eq!(host.plane.borrow().planned_planes, 0);

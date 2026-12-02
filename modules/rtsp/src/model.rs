@@ -1086,6 +1086,7 @@ impl Open {
     pub(crate) fn accepts_extension_announce(
         &self,
         announce: &Announce<amaterasu_gamestream::sdp::NegotiatedVideoFormat>,
+        wire_budget_supported: bool,
     ) -> bool {
         let profile = self.effective_profile();
         let channels = self.channels.unwrap_or(2);
@@ -1104,10 +1105,11 @@ impl Open {
             && announce.video.fps == profile.fps
             // Moonlight reserves bandwidth before ANNOUNCE. The prepared
             // rate is a ceiling; a smaller valid encoder budget is allowed.
-            && (100..=profile.bitrate_kbps).contains(&announce.video.bitrate_kbps)
-            && self.negotiation_bounds.is_none_or(|bounds| {
-                announce.video.bitrate_kbps <= bounds.max_bitrate_kbps
-            })
+            && ((wire_budget_supported && announce.video.configured_bitrate_kbps.is_some_and(|rate| rate > 0))
+                || ((100..=profile.bitrate_kbps).contains(&announce.video.bitrate_kbps)
+                    && self.negotiation_bounds.is_none_or(|bounds| {
+                        announce.video.bitrate_kbps <= bounds.max_bitrate_kbps
+                    })))
             && announce.video.max_reference_frames == profile.max_reference_frames
             && announce.video.slices_per_frame == 1
             // An opaque codec owns its color representation. This legacy

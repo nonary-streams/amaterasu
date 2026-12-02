@@ -81,13 +81,48 @@ pub(crate) struct NegotiatedRoute {
     pub limits: VideoFramingLimits,
 }
 
+pub(crate) struct ExtensionProbe {
+    pub limits: VideoFramingLimits,
+    pub wire_budget_supported: bool,
+    pub wire_budget_hint: Option<amaterasu_module_sdk::video_framing::WireBudgetHint>,
+}
+
 pub(crate) fn probe_extension_chain(
     runtime: &RuntimeClient,
     route: &crate::model::ExtensionRoute,
     media: u64,
     config: &crate::model::PrepareConfig,
-) -> PlaneResult<VideoFramingLimits> {
+) -> PlaneResult<ExtensionProbe> {
     native::probe_chain(runtime, route, media, config)
+}
+
+pub(crate) fn resolve_extension_wire_budget(
+    runtime: &RuntimeClient,
+    route: &crate::model::ExtensionRoute,
+    limits: &VideoFramingLimits,
+    request: VideoWireBudgetRequest,
+) -> PlaneResult<u32> {
+    // SAFETY: the route is selected by trusted configuration and the SDK binds
+    // its exact typed table only for the duration of the pure calculation.
+    unsafe {
+        amaterasu_module_sdk::video_framing::resolve_wire_budget(
+            runtime,
+            &route.framer_service,
+            encoder_format(route.profile.codec),
+            encoder_format(route.profile.framing),
+            limits,
+            request,
+        )
+    }
+    .map_err(|_| "invalid_extension_wire_budget")
+}
+
+fn encoder_format(format: amaterasu_contracts::media_profile::FormatId) -> EncoderFormatId {
+    EncoderFormatId {
+        namespace_id: format.namespace_id,
+        value: format.value,
+        schema: format.schema,
+    }
 }
 
 #[derive(Debug)]

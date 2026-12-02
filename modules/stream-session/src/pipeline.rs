@@ -36,6 +36,7 @@ use crate::{
     },
 };
 use amaterasu_gamestream::control::HostFeedback;
+use amaterasu_media::{VideoFramingLimits, VideoWireBudgetRequest};
 use amaterasu_module_sdk::{Command, ModuleResult, Response, RuntimeClient};
 use record::{Record, Resource, State, error};
 use rpc::Send;
@@ -124,12 +125,19 @@ type Probe<'a> = dyn FnMut(
         &crate::model::ExtensionRoute,
         u64,
         &crate::model::PrepareConfig,
-    ) -> Result<amaterasu_media::VideoFramingLimits, &'static str>
+    ) -> Result<crate::plane::ExtensionProbe, &'static str>
+    + 'a;
+type ResolveBudget<'a> = dyn FnMut(
+        &crate::model::ExtensionRoute,
+        &VideoFramingLimits,
+        VideoWireBudgetRequest,
+    ) -> Result<u32, &'static str>
     + 'a;
 
 struct NativeOperations<'a, 'b> {
     factory: &'a mut Factory<'b>,
     probe: &'a mut Probe<'b>,
+    resolve_budget: &'a mut ResolveBudget<'b>,
 }
 
 /// Queued events need a batch request only when the direct lane is not
@@ -427,15 +435,20 @@ impl Pipeline {
                     runtime.send_ephemeral(command)
                 }
             },
-            &mut |handles, providers, route| {
-                match route {
-                    Some(route) => Plane::new_planned(runtime, handles, providers, route),
-                    None => Plane::new(runtime, handles, providers),
-                }
-                .map(|plane| Box::new(plane) as Box<dyn Drive>)
-            },
-            &mut |route, media, config| {
-                crate::plane::probe_extension_chain(runtime, route, media, config)
+            &mut NativeOperations {
+                factory: &mut |handles, providers, route| {
+                    match route {
+                        Some(route) => Plane::new_planned(runtime, handles, providers, route),
+                        None => Plane::new(runtime, handles, providers),
+                    }
+                    .map(|plane| Box::new(plane) as Box<dyn Drive>)
+                },
+                probe: &mut |route, media, config| {
+                    crate::plane::probe_extension_chain(runtime, route, media, config)
+                },
+                resolve_budget: &mut |route, limits, request| {
+                    crate::plane::resolve_extension_wire_budget(runtime, route, limits, request)
+                },
             },
             &mut |service, payload| runtime.call_direct(service, payload),
         );
@@ -479,19 +492,27 @@ impl Pipeline {
         factory: &mut Factory<'_>,
         probe: &mut Probe<'_>,
     ) -> ModuleResult<()> {
-        self.tick_with_direct(now, send, factory, probe, &mut |_, _| {
-            Ok(amaterasu_module_sdk::DirectReply::Unavailable {
-                code: amaterasu_module_sdk::DIRECT_UNAVAILABLE.into(),
-            })
-        })
+        self.tick_with_direct(
+            now,
+            send,
+            &mut NativeOperations {
+                factory,
+                probe,
+                resolve_budget: &mut |_, _, _| Err("unsupported"),
+            },
+            &mut |_, _| {
+                Ok(amaterasu_module_sdk::DirectReply::Unavailable {
+                    code: amaterasu_module_sdk::DIRECT_UNAVAILABLE.into(),
+                })
+            },
+        )
     }
 
     fn tick_with_direct(
         &mut self,
         now: u64,
         send: &mut Send<'_>,
-        factory: &mut Factory<'_>,
-        probe: &mut Probe<'_>,
+        operations: &mut NativeOperations<'_, '_>,
         direct: &mut direct_input::DirectCall<'_>,
     ) -> ModuleResult<()> {
         if !self.journal.loaded {
@@ -575,8 +596,7 @@ impl Pipeline {
                 .records
                 .remove(&job.session)
                 .expect("owned workflow record");
-            let mut operations = NativeOperations { factory, probe };
-            let retain = self.advance(&mut record, &mut job, now, send, &mut operations);
+            let retain = self.advance(&mut record, &mut job, now, send, operations);
             self.records.insert(record.id, record);
             if retain {
                 if let Some(predecessor) = job.retire_paused_display.take() {
@@ -627,15 +647,16 @@ impl Pipeline {
                         })
                     {
                         self.receive(
-                            id,
-                            actions::RequestCaller {
-                                principal: caller,
+                            actions::Incoming {
+                                request: id,
+                                owner: caller,
                                 approved_api: service == "nonary.stream-status/1",
+                                now,
+                                remaining: 0,
                             },
                             operation,
-                            now,
-                            0,
                             send,
+                            operations.resolve_budget,
                         );
                     } else {
                         rpc::complete(send, id, error("restart_recovery_unconfirmed"));
@@ -690,15 +711,16 @@ impl Pipeline {
                     serde_json::from_value::<Operation>(payload).map_err(|e| e.to_string())
                 }) {
                     Ok(operation) => self.receive(
-                        id,
-                        actions::RequestCaller {
-                            principal: caller,
+                        actions::Incoming {
+                            request: id,
+                            owner: caller,
                             approved_api: service == "nonary.stream-status/1",
+                            now,
+                            remaining: remaining_ms,
                         },
                         operation,
-                        now,
-                        remaining_ms,
                         send,
+                        operations.resolve_budget,
                     ),
                     Err(_) => {
                         rpc::complete(send, id, error("invalid_request"));

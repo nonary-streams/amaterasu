@@ -698,6 +698,26 @@ impl FramingProvider for UnsupportedFramer {
     }
 }
 impl<const MARKER: u8> FramingProvider for ProductionFramer<MARKER> {
+    const WIRE_BUDGET: bool = MARKER == 2;
+
+    fn wire_budget(
+        &self,
+        principal: &str,
+        codec: EncoderFormatId,
+        framing: EncoderFormatId,
+        limits: &VideoFramingLimits,
+        request: VideoWireBudgetRequest,
+    ) -> Result<u32, Status> {
+        self.probe(principal, codec, framing, limits)?;
+        if request != VideoWireBudgetRequest::new(25_000, 60, 128_000)
+            || limits.network_overhead != 28
+            || limits.packet_size != 1024
+        {
+            return Err(STATUS_INVALID_ARGUMENT);
+        }
+        Ok(14_000_000)
+    }
+
     fn probe(
         &self,
         principal: &str,
@@ -1099,7 +1119,29 @@ fn planned_pump_switches_framers_and_delivers_through_the_real_transport() {
             let mut unsupported = route.clone();
             unsupported.framer_service = BAD_FRAMER.into();
             assert!(probe_extension_chain(&consumer, &unsupported, media_stream, &config).is_err());
-            let limits = probe_extension_chain(&consumer, &route, media_stream, &config).unwrap();
+            let checked = probe_extension_chain(&consumer, &route, media_stream, &config).unwrap();
+            assert_eq!(checked.wire_budget_supported, framer_marker == 2);
+            let limits = checked.limits;
+            let budget = resolve_extension_wire_budget(
+                &consumer,
+                &route,
+                &limits,
+                VideoWireBudgetRequest::new(25_000, 60, 128_000),
+            );
+            if framer_marker == 2 {
+                assert_eq!(budget, Ok(14_000_000));
+                assert!(
+                    resolve_extension_wire_budget(
+                        &consumer,
+                        &route,
+                        &limits,
+                        VideoWireBudgetRequest::new(25_000, 60, 0),
+                    )
+                    .is_err()
+                );
+            } else {
+                assert!(budget.is_err());
+            }
             let selection = VideoUnitSelection {
                 stream: video_stream,
                 generation: video_stream,

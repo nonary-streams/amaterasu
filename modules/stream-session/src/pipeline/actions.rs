@@ -10,33 +10,25 @@ enum StartMode {
     BeforePlay,
 }
 
-pub(super) struct RequestCaller {
-    pub(super) principal: String,
-    pub(super) approved_api: bool,
-}
-
-struct Incoming {
-    request: u64,
-    owner: String,
-    approved_api: bool,
-    now: u64,
-    remaining: u64,
+pub(super) struct Incoming {
+    pub request: u64,
+    pub owner: String,
+    pub approved_api: bool,
+    pub now: u64,
+    pub remaining: u64,
 }
 
 impl Pipeline {
     pub(super) fn receive(
         &mut self,
-        request: u64,
-        caller: RequestCaller,
+        input: Incoming,
         operation: Operation,
-        now: u64,
-        remaining: u64,
         send: &mut Send<'_>,
+        resolve_budget: &mut ResolveBudget<'_>,
     ) {
-        let RequestCaller {
-            principal: owner,
-            approved_api,
-        } = caller;
+        let Incoming {
+            request, ref owner, ..
+        } = input;
         let opens_session = matches!(
             &operation,
             Operation::Prepare(_)
@@ -56,18 +48,11 @@ impl Pipeline {
             Operation::Prepare(_)
                 | Operation::Start { .. }
                 | Operation::StartWhenAuthenticated { .. }
-        ) && let Err(code) = self.authorize_open(&owner)
+        ) && let Err(code) = self.authorize_open(owner)
         {
             rpc::complete(send, request, error(code));
             return;
         }
-        let input = Incoming {
-            request,
-            owner,
-            approved_api,
-            now,
-            remaining,
-        };
         match operation {
             Operation::ReserveHistoryActivity {
                 activity_id,
@@ -160,7 +145,14 @@ impl Pipeline {
             Operation::Start {
                 session,
                 configuration,
-            } => self.start(input, session, configuration, StartMode::Immediate, send),
+            } => self.start(
+                input,
+                session,
+                configuration,
+                StartMode::Immediate,
+                send,
+                resolve_budget,
+            ),
             Operation::StartWhenAuthenticated {
                 session,
                 configuration,
@@ -175,6 +167,7 @@ impl Pipeline {
                     StartMode::WhenAuthenticated
                 },
                 send,
+                resolve_budget,
             ),
             Operation::ReconfigureAudio { session, audio } => {
                 self.reconfigure_audio(input, session, *audio, send)
@@ -398,6 +391,7 @@ impl Pipeline {
         mut configuration: StartConfig,
         mode: StartMode,
         send: &mut Send<'_>,
+        resolve_budget: &mut ResolveBudget<'_>,
     ) {
         let Incoming {
             request,
@@ -440,43 +434,20 @@ impl Pipeline {
             rpc::complete(send, request, error("session_not_found"));
             return;
         };
-        if let Some(profile) = configuration.configuration.extension_profile.clone() {
-            let Some(route) = record.extension_route.as_ref().filter(|route| {
-                owner == "amaterasu.rtsp"
-                    && configuration.client_feature_flags.is_some()
-                    && record.extension_limits.is_some()
-                    && route.profile == profile
-            }) else {
-                rpc::complete(send, request, error("extension_profile_not_offered"));
-                return;
-            };
-            let mut expected = record
-                .config
-                .extension_probe
-                .clone()
-                .expect("offered profile has probe configuration");
-            expected.extension_profile = Some(profile);
-            // The client selects its color mode in ANNOUNCE, after the offer
-            // probe. Video checks the selected encoder with the final config.
-            expected.color_mode = configuration.configuration.color_mode;
-            // The authenticated ANNOUNCE may lower the rate from the probed
-            // ceiling. Preserve every other field of the preflight agreement.
-            let bitrate = configuration.configuration.bitrate;
-            if (100_000..=expected.bitrate).contains(&bitrate) {
-                expected.bitrate = bitrate;
-            }
-            if configuration.configuration != expected
-                || configuration.source_id.is_some()
-                || configuration.encoder_provider.is_some()
-                || configuration.encoder_options.is_some()
-            {
-                rpc::complete(send, request, error("extension_configuration_mismatch"));
-                return;
-            }
-            configuration.source_id = Some(route.source_id);
-            configuration.encoder_provider = Some(route.encoder_provider.clone());
-            configuration.encoder = route.encoder.clone();
+        if configuration.configuration.extension_profile.is_none()
+            && configuration.extension_wire_bitrate_kbps.is_some()
+        {
+            rpc::complete(send, request, error("invalid_extension_wire_budget"));
+            return;
         }
+        let accepted_wire_budget =
+            match resolve_extension_start(record, &mut configuration, Some(resolve_budget)) {
+                Ok(budget) => budget,
+                Err(code) => {
+                    rpc::complete(send, request, error(code));
+                    return;
+                }
+            };
         if let Err(code) =
             validate_start_configuration(lifecycle_admitter, record, &mut configuration)
         {
@@ -499,6 +470,7 @@ impl Pipeline {
             rpc::complete(send, request, error("invalid_state"));
             return;
         }
+        record.extension_wire_budget = accepted_wire_budget;
         record.start = Some(configuration);
         if mode == StartMode::BeforePlay {
             // RTSP has authenticated the client and supplied its negotiated
@@ -782,6 +754,120 @@ fn unix_time_millis() -> i64 {
         Ok(duration) => i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
         Err(error) => -i64::try_from(error.duration().as_millis()).unwrap_or(i64::MAX),
     }
+}
+
+/// Translate an RTSP-selected extension into the approved native encoder route.
+fn resolve_extension_start(
+    record: &Record,
+    configuration: &mut StartConfig,
+    resolve_budget: Option<&mut ResolveBudget<'_>>,
+) -> Result<Option<record::AcceptedWireBudget>, &'static str> {
+    let Some(profile) = configuration.configuration.extension_profile.as_ref() else {
+        return Ok(None);
+    };
+    let route = record
+        .extension_route
+        .as_ref()
+        .filter(|route| {
+            record.owner == "amaterasu.rtsp"
+                && configuration.client_feature_flags.is_some()
+                && record.extension_limits.is_some()
+                && &route.profile == profile
+        })
+        .ok_or("extension_profile_not_offered")?;
+    let mut expected = record
+        .config
+        .extension_probe
+        .clone()
+        .expect("offered profile has probe configuration");
+    expected.extension_profile = Some(profile.clone());
+    // The client selects its color mode in ANNOUNCE, after the offer
+    // probe. Video checks the selected encoder with the final config.
+    expected.color_mode = configuration.configuration.color_mode;
+    if (100_000..=expected.bitrate).contains(&configuration.configuration.bitrate) {
+        expected.bitrate = configuration.configuration.bitrate;
+    }
+    if configuration.configuration != expected
+        || configuration.source_id.is_some()
+        || configuration.encoder_provider.is_some()
+        || configuration.encoder_options.is_some()
+    {
+        return Err("extension_configuration_mismatch");
+    }
+    configuration.source_id = Some(route.source_id);
+    configuration.encoder_provider = Some(route.encoder_provider.clone());
+    configuration.encoder = route.encoder.clone();
+    let requested = configuration.extension_wire_bitrate_kbps.take();
+    let accepted = match (record.extension_wire_budget, requested) {
+        (Some(budget), Some(requested)) if budget.requested_kbps == requested => Some(budget),
+        (Some(_), _) => return Err("start_conflict"),
+        (None, Some(_)) if record.start.is_some() => return Err("start_conflict"),
+        (None, Some(requested)) => Some(plan_wire_budget(
+            record,
+            route,
+            configuration.configuration.fps,
+            requested,
+            resolve_budget.ok_or("start_conflict")?,
+        )?),
+        (None, None) => None,
+    };
+    if let Some(budget) = accepted {
+        configuration.configuration.bitrate = budget.encoder_bitrate_bps;
+    }
+    Ok(accepted)
+}
+
+/// A negotiated wire ceiling and the selected encoder rate use different units.
+fn plan_wire_budget(
+    record: &Record,
+    route: &crate::model::ExtensionRoute,
+    fps: u32,
+    requested_kbps: u32,
+    resolve_budget: &mut ResolveBudget<'_>,
+) -> Result<record::AcceptedWireBudget, &'static str> {
+    let limits = record
+        .extension_limits
+        .as_ref()
+        .expect("offered transport limits");
+    let audio_bps = if record.config.stream_audio {
+        record.config.audio.bitrate
+    } else {
+        0
+    };
+    let request = VideoWireBudgetRequest::new(requested_kbps, fps, audio_bps);
+    if !record.extension_wire_budget_supported || !request.valid() {
+        return Err("invalid_extension_wire_budget");
+    }
+    let encoder_bitrate_bps = resolve_budget(route, limits, request)?;
+    if !request.admits_encoder_bitrate(encoder_bitrate_bps) {
+        return Err("invalid_extension_wire_budget");
+    }
+    Ok(record::AcceptedWireBudget {
+        requested_kbps,
+        encoder_bitrate_bps,
+    })
+}
+
+/// Match cleanup to the accepted start even after its capture lease has detached.
+pub(super) fn validate_stop_configuration(
+    lifecycle_admitter: bool,
+    record: &Record,
+    configuration: &mut StartConfig,
+) -> Result<(), &'static str> {
+    let Some(start) = &record.start else {
+        // Cleanup-only adoption has no stored configuration to compare.
+        return validate_start_configuration(lifecycle_admitter, record, configuration);
+    };
+    // RTSP repeats the negotiated fields; stream-session owns the native
+    // encoder fields added to a start that actually used the extension.
+    if start.source_id.is_some() && start.configuration.extension_profile.is_some() {
+        resolve_extension_start(record, configuration, None)?;
+    }
+    configuration.configuration.normalize_codec()?;
+    if start != configuration {
+        return Err("start_conflict");
+    }
+    Ok(())
 }
 
 /// Startup and cleanup adoption share the same owner, frozen configuration and

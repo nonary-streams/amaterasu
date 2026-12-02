@@ -64,6 +64,8 @@ pub(super) struct Record {
     pub negotiated_color: Option<amaterasu_gamestream::sdp::ColorMode>,
     pub negotiated_video: Option<crate::model::NegotiatedVideo>,
     pub extension_offer: Option<amaterasu_contracts::media_profile::VideoProfile>,
+    pub extension_wire_budget_supported: bool,
+    pub extension_wire_budget_hint: Option<WireBudgetHint>,
     pub extension_announce: Option<
         amaterasu_gamestream::sdp::Announce<amaterasu_gamestream::sdp::NegotiatedVideoFormat>,
     >,
@@ -111,6 +113,28 @@ pub(super) struct Record {
     pub issues: StreamIssueOutbox,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub(super) struct WireBudgetHint {
+    pub attribute: String,
+    pub minimum: u32,
+    pub maximum: u32,
+    pub kilobits_per_unit: u32,
+}
+
+impl WireBudgetHint {
+    pub fn valid_for(&self, profile: &amaterasu_contracts::media_profile::VideoProfile) -> bool {
+        self.minimum > 0
+            && self.minimum <= self.maximum
+            && self.kilobits_per_unit > 0
+            && self.maximum.checked_mul(self.kilobits_per_unit).is_some()
+            && profile.wire_attributes.iter().any(|attribute| {
+                attribute.name == self.attribute
+                    && attribute.phase
+                        != amaterasu_contracts::media_profile::VideoProfileAttributePhase::Describe
+            })
+    }
+}
+
 impl Record {
     pub(super) fn accept_extension_announce(
         &mut self,
@@ -125,7 +149,9 @@ impl Record {
             return false;
         };
         if self.extension_offer.as_ref() != Some(profile)
-            || !self.config.accepts_extension_announce(announce)
+            || !self
+                .config
+                .accepts_extension_announce(announce, self.extension_wire_budget_supported)
         {
             let expected = self.config.effective_profile();
             eprintln!(
@@ -265,8 +291,40 @@ impl Record {
                     format.dynamic_range == amaterasu_module_sdk::DynamicRange::Hdr,
                 )
             });
-            payload["configuration"]["configuration"]["bitrate"] =
-                json!(announce.video.bitrate_kbps.checked_mul(1_000)?);
+            if !self.extension_wire_budget_supported
+                || announce
+                    .video
+                    .configured_bitrate_kbps
+                    .is_none_or(|rate| rate == 0)
+            {
+                payload["configuration"]["configuration"]["bitrate"] =
+                    json!(announce.video.bitrate_kbps.checked_mul(1_000)?);
+            }
+            if self.extension_wire_budget_supported {
+                if let Some(configured) = announce
+                    .video
+                    .configured_bitrate_kbps
+                    .filter(|rate| *rate > 0)
+                {
+                    let mut wire = configured.min(4_000_000);
+                    if let Some(hint) = &self.extension_wire_budget_hint {
+                        let link = announce
+                            .wire_attributes
+                            .get(&hint.attribute)
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .filter(|value| (hint.minimum..=hint.maximum).contains(value));
+                        // An invalid or missing peer ceiling cannot authorize a higher rate.
+                        wire = wire.min(
+                            link.and_then(|value| value.checked_mul(hint.kilobits_per_unit))
+                                .unwrap_or(announce.video.bitrate_kbps),
+                        );
+                    }
+                    if let Some(cap) = self.config.max_bitrate_kbps.filter(|cap| *cap > 0) {
+                        wire = wire.min(cap);
+                    }
+                    payload["configuration"]["extension_wire_bitrate_kbps"] = json!(wire);
+                }
+            }
             payload["configuration"]["configuration"]["extension_profile"] = json!(profile);
             payload["configuration"]["configuration"]["color_mode"] = json!(announce.video.color);
             return Some(payload);

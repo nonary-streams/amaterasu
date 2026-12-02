@@ -13,7 +13,11 @@ pub const VIDEO_UNIT_VERSION: u32 = 1;
 /// FEC policy fields extend the v1 limits prefix and require framing API v2.
 pub const VIDEO_FRAMING_LIMITS_VERSION: u32 = 2;
 pub const VIDEO_FRAMING_INTERFACE_MAJOR: u32 = 2;
-pub const VIDEO_FRAMING_INTERFACE_MINOR: u32 = 1;
+pub const VIDEO_FRAMING_INTERFACE_MINOR: u32 = 3;
+pub const VIDEO_FRAMING_HINT_MINOR: u32 = 3;
+pub const VIDEO_EXTENSION_MAX_BITRATE_BPS: u32 = 4_000_000_000;
+pub const VIDEO_FRAMING_WIRE_BUDGET_MINOR: u32 = 2;
+pub const VIDEO_WIRE_BUDGET_VERSION: u32 = 1;
 pub const VIDEO_UNIT_KEYFRAME: u32 = 1;
 pub const VIDEO_UNIT_DISCONTINUITY: u32 = 2;
 pub const VIDEO_UNIT_END_OF_STREAM: u32 = 4;
@@ -554,11 +558,105 @@ pub struct VideoFramingApiV2_1 {
     ) -> Status,
 }
 
+/// A peer-negotiated total link budget and the already selected stream rates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VideoWireBudgetRequest {
+    pub size: u32,
+    pub version: u32,
+    pub wire_bitrate_kbps: u32,
+    pub frames_per_second: u32,
+    pub audio_bitrate_bps: u32,
+    pub reserved: u32,
+}
+
+impl VideoWireBudgetRequest {
+    pub fn new(wire_bitrate_kbps: u32, frames_per_second: u32, audio_bitrate_bps: u32) -> Self {
+        Self {
+            size: size_of::<Self>() as u32,
+            version: VIDEO_WIRE_BUDGET_VERSION,
+            wire_bitrate_kbps,
+            frames_per_second,
+            audio_bitrate_bps,
+            reserved: 0,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.size as usize == size_of::<Self>()
+            && self.version == VIDEO_WIRE_BUDGET_VERSION
+            && self.reserved == 0
+            && (1..=VIDEO_EXTENSION_MAX_BITRATE_BPS / 1000).contains(&self.wire_bitrate_kbps)
+            && (1..=1000).contains(&self.frames_per_second)
+    }
+
+    pub fn admits_encoder_bitrate(&self, bitrate_bps: u32) -> bool {
+        self.valid()
+            && bitrate_bps >= 100_000
+            && u64::from(bitrate_bps) <= u64::from(self.wire_bitrate_kbps) * 1000
+    }
+}
+
+/// Optional v2.2 read-only calculation of an encoder payload rate. The framer
+/// must interpret the supplied frozen transport limits and return a bitrate in
+/// bits per second. No provider or stream state may change on any result.
+#[repr(C)]
+pub struct VideoFramingApiV2_2 {
+    pub base: VideoFramingApiV2_1,
+    pub wire_budget: unsafe extern "C" fn(
+        *mut c_void,
+        *const EncoderFormatId,
+        *const EncoderFormatId,
+        *const VideoFramingLimits,
+        *const VideoWireBudgetRequest,
+        *mut u32,
+    ) -> Status,
+}
+
+/// Numeric ANNOUNCE attribute used to cap the selected framer's wire rate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct VideoWireBudgetHintV1 {
+    pub name_length: u32,
+    pub minimum: u32,
+    pub maximum: u32,
+    pub kilobits_per_unit: u32,
+    pub name: [u8; 128],
+}
+
+#[repr(C)]
+pub struct VideoFramingApiV2_3 {
+    pub base: VideoFramingApiV2_2,
+    pub wire_budget_hint: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const EncoderFormatId,
+            *const EncoderFormatId,
+            *const VideoFramingLimits,
+            *mut VideoWireBudgetHintV1,
+        ) -> Status,
+    >,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FRAME_CLOCK_STREAM_RELATIVE;
     use amaterasu_abi::BorrowedBytes;
+
+    #[test]
+    fn wire_budget_accepts_multigigabit_without_overflow_and_preserves_abi() {
+        let request = VideoWireBudgetRequest::new(4_000_000, 120, 128_000);
+        assert!(request.valid());
+        assert!(request.admits_encoder_bitrate(4_000_000_000));
+        assert!(!VideoWireBudgetRequest::new(4_000_001, 120, 128_000).valid());
+        assert!(!VideoWireBudgetRequest::new(1, 120, 0).admits_encoder_bitrate(100_000));
+        assert_eq!(size_of::<VideoWireBudgetHintV1>(), 144);
+        assert_eq!(
+            std::mem::offset_of!(VideoFramingApiV2_3, wire_budget_hint),
+            size_of::<VideoFramingApiV2_2>()
+        );
+    }
 
     fn id(value: u64) -> EncoderFormatId {
         EncoderFormatId {

@@ -402,6 +402,24 @@ impl Controller {
                 &key,
             )?;
             record.session = Some(session);
+            record.extension_wire_budget_supported = profile.is_some()
+                && payload["extension_wire_budget_supported"].as_bool() == Some(true);
+            record.extension_wire_budget_hint = None;
+            if record.extension_wire_budget_supported
+                && let Some(value) = payload
+                    .get("extension_wire_budget_hint")
+                    .filter(|value| !value.is_null())
+            {
+                let hint = serde_json::from_value::<super::record::WireBudgetHint>(value.clone())
+                    .ok()
+                    .filter(|hint| hint.valid_for(profile.as_ref().expect("supported profile")));
+                if hint.is_none() {
+                    // An unusable optional capability must not strand the already
+                    // prepared session; retain the legacy encoder-rate path.
+                    record.extension_wire_budget_supported = false;
+                }
+                record.extension_wire_budget_hint = hint;
+            }
             record.extension_offer = profile;
             record.negotiation = Some(negotiation);
             record.needs_lookup = false;

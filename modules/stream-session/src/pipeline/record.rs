@@ -140,6 +140,12 @@ pub(super) struct PendingVideoWarmup {
     pub deadline: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AcceptedWireBudget {
+    pub(super) requested_kbps: u32,
+    pub(super) encoder_bitrate_bps: u32,
+}
+
 pub(super) struct Record {
     /// Failures recorded for the launch owner, published from the tick.
     pub issues: amaterasu_module_sdk::stream_lifecycle::StreamIssueOutbox,
@@ -147,6 +153,10 @@ pub(super) struct Record {
     pub extension_route: Option<crate::model::ExtensionRoute>,
     pub extension_checked: bool,
     pub extension_limits: Option<amaterasu_media::VideoFramingLimits>,
+    pub extension_hint_fallback_pending: bool,
+    pub extension_wire_budget_supported: bool,
+    pub extension_wire_budget_hint: Option<amaterasu_module_sdk::video_framing::WireBudgetHint>,
+    pub extension_wire_budget: Option<AcceptedWireBudget>,
     pub negotiated_route: Option<crate::plane::NegotiatedRoute>,
     pub id: u64,
     pub history: super::history::SessionHistory,
@@ -422,6 +432,10 @@ impl Record {
             extension_route: None,
             extension_checked: false,
             extension_limits: None,
+            extension_hint_fallback_pending: false,
+            extension_wire_budget_supported: false,
+            extension_wire_budget_hint: None,
+            extension_wire_budget: None,
             negotiated_route: None,
             id,
             history: super::history::SessionHistory::new(id, config.history_activity_id.clone()),
@@ -753,6 +767,8 @@ impl Record {
             "encoder_provider": self.start.as_ref().and_then(|start| start.encoder_provider.as_deref()),
             "source_id": self.start.as_ref().and_then(|start| start.source_id),
             "client_feature_flags": self.start.as_ref().and_then(|start| start.client_feature_flags),
+            "extension_wire_budget_supported": self.extension_limits.is_some() && self.extension_wire_budget_supported,
+            "extension_wire_budget_hint": self.extension_wire_budget_hint.as_ref().map(|hint| json!({"attribute":hint.attribute,"minimum":hint.minimum,"maximum":hint.maximum,"kilobits_per_unit":hint.kilobits_per_unit})),
             "extension_profile": self.extension_limits.as_ref().and_then(|_| self.extension_route.as_ref().map(|route| &route.profile)),
             "haptics_pcm_negotiated": self.start.as_ref().is_some_and(|start| {
                 start.client_feature_flags.is_some_and(|flags| {

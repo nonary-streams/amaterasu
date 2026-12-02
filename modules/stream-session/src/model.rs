@@ -203,6 +203,10 @@ pub struct ExtensionRoute {
     pub encoder: EncoderSelection,
     pub video_unit_service: String,
     pub framer_service: String,
+    /// This protocol route may negotiate a total wire rate. Offer it only
+    /// when its selected framer implements the budget conversion contract.
+    #[serde(default)]
+    pub requires_wire_budget: bool,
     pub plan_transport_service: String,
 }
 impl ExtensionRoute {
@@ -1184,6 +1188,8 @@ fn is_default_qp(value: &i32) -> bool {
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartConfigData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_wire_bitrate_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_adjustments: Vec<amaterasu_gamestream::sdp::StreamAdjustment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1672,7 +1678,12 @@ impl VideoConfiguration {
             && self.fps_milli.is_none_or(|rate| {
                 (1000..=1_000_000).contains(&rate) && rate.div_ceil(1000) == self.fps
             })
-            && (100_000..=1_000_000_000).contains(&self.bitrate)
+            && (100_000..=if self.extension_profile.is_some() {
+                4_000_000_000
+            } else {
+                1_000_000_000
+            })
+                .contains(&self.bitrate)
             && self.slices_per_frame >= 1
             && self.nvenc_settings.validate().is_ok()
             && self.max_reference_frames <= 16

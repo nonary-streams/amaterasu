@@ -1088,6 +1088,8 @@ pub(super) fn record(state: State) -> Record {
         negotiated_color: None,
         negotiated_video: None,
         extension_offer: None,
+        extension_wire_budget_supported: false,
+        extension_wire_budget_hint: None,
         extension_announce: None,
         url: "rtspenc://127.0.0.1:48010/launch-5".into(),
         session_token: "00112233445566778899aabbccddeeff".into(),
@@ -1804,6 +1806,8 @@ fn cancelled_parent_reaches_cleanup_failed_when_settlement_stays_unavailable() {
         negotiated_color: None,
         negotiated_video: None,
         extension_offer: None,
+        extension_wire_budget_supported: false,
+        extension_wire_budget_hint: None,
         extension_announce: None,
         url: "rtspenc://127.0.0.1:48010/launch-5".into(),
         session_token: "00112233445566778899aabbccddeeff".into(),
@@ -4470,7 +4474,9 @@ fn prepared_controller_advertises_only_the_preflighted_extension() {
         };
         let prepared = json!({"ok":true,"state":"prepared","session":23,
             "audio_local":"127.0.0.1:51000","video_local":"127.0.0.1:51002","control_local":"127.0.0.1:51004",
-            "extension_profile":if offered { profile.clone() } else { Value::Null }});
+            "extension_profile":if offered { profile.clone() } else { Value::Null },
+            "extension_wire_budget_supported": true,
+            "extension_wire_budget_hint": {"attribute":"unoffered", "minimum":1, "maximum":1, "kilobits_per_unit":800}});
         let mut endpoint = Endpoint {
             active_request: true,
             ..Endpoint::default()
@@ -4478,6 +4484,8 @@ fn prepared_controller_advertises_only_the_preflighted_extension() {
         let runtime = client(&mut endpoint);
         controller.prepared(&mut record, job, &prepared, 10, &runtime);
         assert_eq!(record.state, State::Ready);
+        assert!(!record.extension_wire_budget_supported);
+        assert_eq!(record.session, Some(23));
         let target = record.url.clone();
         let negotiation = record.negotiation.as_mut().unwrap();
         negotiation

@@ -2071,7 +2071,10 @@ pub struct Harness {
     pub plane: Rc<RefCell<PlaneState>>,
     pub real_transport: Option<Rc<RefCell<crate::plane::test_support::TransportState>>>,
     pub now: u64,
+    pub extension_probe_error: Option<&'static str>,
     pub extension_probe_limits: Option<amaterasu_media::VideoFramingLimits>,
+    pub extension_budget_response: Option<u32>,
+    pub extension_budget_requests: Vec<amaterasu_media::VideoWireBudgetRequest>,
 }
 impl Harness {
     pub fn new() -> Self {
@@ -2099,7 +2102,10 @@ impl Harness {
             plane: Rc::new(RefCell::new(plane_state)),
             real_transport: None,
             now: 0,
+            extension_probe_error: None,
             extension_probe_limits: None,
+            extension_budget_response: None,
+            extension_budget_requests: Vec::new(),
         }
     }
     pub fn with_restart_state(document: Value, revision: u64) -> Self {
@@ -2126,24 +2132,42 @@ impl Harness {
         // The pipeline never calls one of these from inside the other.
         let broker = RefCell::new(&mut self.broker);
         let real_transport = self.real_transport.clone();
+        let probe_error = self.extension_probe_error;
         let probe_limits = self.extension_probe_limits;
+        let budget_response = self.extension_budget_response;
+        let budget_requests = &mut self.extension_budget_requests;
         self.pipeline
             .tick_with_direct(
                 self.now,
                 &mut |command| broker.borrow_mut().send(command),
-                &mut |_, _, route| {
-                    if route.is_some() {
-                        state.borrow_mut().planned_planes += 1;
-                    }
-                    if let Some(transport) = &real_transport {
-                        Ok(Box::new(QueuePlane(
-                            crate::plane::test_support::TestPlane::new(transport.clone()),
-                        )))
-                    } else {
-                        Ok(Box::new(FakePlane(state.clone())))
-                    }
+                &mut super::super::NativeOperations {
+                    factory: &mut |_, _, route| {
+                        if route.is_some() {
+                            state.borrow_mut().planned_planes += 1;
+                        }
+                        if let Some(transport) = &real_transport {
+                            Ok(Box::new(QueuePlane(
+                                crate::plane::test_support::TestPlane::new(transport.clone()),
+                            )))
+                        } else {
+                            Ok(Box::new(FakePlane(state.clone())))
+                        }
+                    },
+                    probe: &mut |_, _, _| {
+                        if let Some(error) = probe_error {
+                            return Err(error);
+                        }
+                        Ok(crate::plane::ExtensionProbe {
+                            limits: probe_limits.ok_or("unsupported")?,
+                            wire_budget_supported: budget_response.is_some(),
+                            wire_budget_hint: None,
+                        })
+                    },
+                    resolve_budget: &mut |_, _, request| {
+                        budget_requests.push(request);
+                        budget_response.ok_or("invalid_extension_wire_budget")
+                    },
                 },
-                &mut |_, _, _| probe_limits.ok_or("unsupported"),
                 &mut |service, payload| broker.borrow_mut().direct(service, payload),
             )
             .unwrap();

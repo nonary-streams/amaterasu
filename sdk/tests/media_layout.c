@@ -110,6 +110,9 @@ _Static_assert(sizeof(AmaterasuNegotiatedVideoPlanTransportApi) == 64, "plan tra
 _Static_assert(offsetof(AmaterasuNegotiatedVideoPlanTransportApi, probe) == 32, "plan probe offset");
 _Static_assert(offsetof(AmaterasuNegotiatedVideoPlanTransportApi, submit) == 48, "plan submit offset");
 _Static_assert(sizeof(AmaterasuVideoFramingApiV2_1) == 48, "video framing probe table layout");
+_Static_assert(sizeof(AmaterasuVideoWireBudgetRequest) == 24, "video wire budget request layout");
+_Static_assert(sizeof(AmaterasuVideoFramingApiV2_2) == 56, "video framing budget table layout");
+_Static_assert(offsetof(AmaterasuVideoFramingApiV2_2, wire_budget) == 48, "video framing v2.1 table prefix");
 _Static_assert(offsetof(AmaterasuVideoFramingApiV2_1, probe) == 40, "video framing probe offset");
 _Static_assert(sizeof(AmaterasuVideoApiV1_1) == 48, "video v1.1 table layout");
 _Static_assert(offsetof(AmaterasuVideoApiV1_1, geometry) == 40, "video geometry offset");
@@ -164,3 +167,6 @@ _Static_assert(offsetof(AmaterasuVideoFramingLimits, max_wire_bytes) == 40, "vid
 _Static_assert(offsetof(AmaterasuVideoFramingLimits, min_fec_percentage) == 48, "video limits v2 tail");
 _Static_assert(sizeof(AmaterasuVideoFramePlan) == 112, "video frame plan layout");
 #endif
+
+_Static_assert(sizeof(AmaterasuVideoWireBudgetHintV1) == 144, "wire budget hint layout");
+_Static_assert(offsetof(AmaterasuVideoFramingApiV2_3, wire_budget_hint) == sizeof(AmaterasuVideoFramingApiV2_2), "wire budget hint prefix");

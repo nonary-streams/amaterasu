@@ -61,6 +61,7 @@ pub struct Video<T = VideoStreamFormat> {
     pub slices_per_frame: i32,
     /// Original user-selected network budget, when sent by Moonlight.
     pub configured_bitrate_kbps: Option<u32>,
+
     pub color: ColorMode,
     /// Zero permits the host to choose; one requires a single reference frame.
     pub max_reference_frames: u32,
@@ -101,6 +102,8 @@ pub struct Announce<T = VideoStreamFormat> {
     pub fec: Fec,
     pub client_feature_flags: u32,
     pub capture_timing: bool,
+    /// Bounded original SDP attributes, for prepared extension budget hints.
+    pub wire_attributes: std::collections::BTreeMap<String, String>,
     pub ignored_attributes: usize,
     pub adjustments: Vec<StreamAdjustment>,
 }

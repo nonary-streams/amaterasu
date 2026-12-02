@@ -770,7 +770,8 @@ typedef struct {
 #define AMATERASU_VIDEO_FRAME_ALLOW_LARGE_UNPROTECTED 1u
 #define AMATERASU_VIDEO_FRAMING_LIMITS_VERSION 2u
 #define AMATERASU_VIDEO_FRAMING_INTERFACE_MAJOR 2u
-#define AMATERASU_VIDEO_FRAMING_INTERFACE_MINOR 1u
+#define AMATERASU_VIDEO_FRAMING_INTERFACE_MINOR 3u
+#define AMATERASU_VIDEO_WIRE_BUDGET_VERSION 1u
 typedef struct { uint64_t namespace_id, value, schema; } AmaterasuVideoFormatId;
 typedef struct {
     uint32_t size, version;
@@ -870,6 +871,25 @@ typedef struct {
     AmaterasuVideoFramingApi base;
     AmaterasuStatus (*probe)(void *, const AmaterasuVideoFormatId *, const AmaterasuVideoFormatId *, const AmaterasuVideoFramingLimits *);
 } AmaterasuVideoFramingApiV2_1;
+
+/* A v2.2 calculation is read-only. The reply is an encoder rate in bits/s. */
+typedef struct {
+    uint32_t size, version, wire_bitrate_kbps, frames_per_second, audio_bitrate_bps, reserved;
+} AmaterasuVideoWireBudgetRequest;
+typedef struct {
+    AmaterasuVideoFramingApiV2_1 base;
+    AmaterasuStatus (*wire_budget)(void *, const AmaterasuVideoFormatId *,
+        const AmaterasuVideoFormatId *, const AmaterasuVideoFramingLimits *,
+        const AmaterasuVideoWireBudgetRequest *, uint32_t *);
+} AmaterasuVideoFramingApiV2_2;
+
+/* Optional numeric ANNOUNCE hint; all-zero denotes no cap. */
+typedef struct { uint32_t name_length, minimum, maximum, kilobits_per_unit; uint8_t name[128]; } AmaterasuVideoWireBudgetHintV1;
+typedef struct {
+    AmaterasuVideoFramingApiV2_2 base;
+    AmaterasuStatus (*wire_budget_hint)(void *, const AmaterasuVideoFormatId *, const AmaterasuVideoFormatId *, const AmaterasuVideoFramingLimits *, AmaterasuVideoWireBudgetHintV1 *);
+} AmaterasuVideoFramingApiV2_3;
+
 
 /* HDR metadata is tied to a completed capture presentation. Fields: RGB xy,
  * white xy (1/50000), max nits, min 1/10000 nit, MaxCLL and MaxFALL. */

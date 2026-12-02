@@ -270,3 +270,60 @@ fn cleanup_recovery_cannot_erase_an_earlier_start_failure_with_the_same_provider
     assert_eq!(root.issue.code, "dependency_rejected");
     assert_eq!(root.issue.phase, "prepare");
 }
+
+#[test]
+fn invalid_hint_warning_waits_for_successful_standard_activation() {
+    for succeeds in [false, true] {
+        let mut host = Harness::new();
+        host.pipeline.enable_stream_issue_reports();
+        host.pipeline.settings.allowed_principals = vec!["amaterasu.rtsp".into()];
+        let profile = json!({"codec":{"namespace_id":7,"value":8,"schema":1}, "framing":{"namespace_id":7,"value":9,"schema":1},"wire_selector":4,"payload_type":100,"encoding_name":"EXAMPLE"});
+        host.pipeline.settings.extension_route = Some(serde_json::from_value(json!({"profile":profile, "source_id":42,"encoder_provider":"fixture", "encoder":{"clsid":"source","friendly_name":"Source","hardware_url":null},"video_unit_service":"example.units/1","framer_service":"example.framer/1","plan_transport_service":"example.plan/1"})).unwrap());
+        host.broker.extension_probe_supported = true;
+        host.extension_probe_error = Some("invalid_extension_wire_budget_hint");
+        let mut request = prepare();
+        request["extension_probe"] = start(0)["configuration"]["configuration"].clone();
+        let prepared = host.response_from(1, "amaterasu.rtsp", request);
+        let session = prepared["session"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{prepared}"));
+        let record = host.pipeline.records.get_mut(&session).unwrap();
+        record.config.rtsp_operation_id = Some("launch-7".into());
+        assert!(record.extension_hint_fallback_pending);
+        host.idle();
+        assert!(
+            !published(&host.broker.commands)
+                .iter()
+                .any(|i| i.reason == "invalid_extension_wire_budget_hint")
+        );
+        let mut request = start(session);
+        if !succeeds {
+            request["configuration"]["configuration"]["width"] = json!(1);
+        }
+        let result = host.response_from(2, "amaterasu.rtsp", request);
+        assert_eq!(result["state"] == "active", succeeds, "{result}");
+        host.idle();
+        assert_eq!(
+            published(&host.broker.commands)
+                .iter()
+                .any(|i| i.reason == "invalid_extension_wire_budget_hint"),
+            succeeds
+        );
+        assert_eq!(
+            host.pipeline.records[&session].extension_hint_fallback_pending,
+            !succeeds
+        );
+        let _ = host.response_from(
+            3,
+            "amaterasu.rtsp",
+            json!({"action":"stop", "session":session}),
+        );
+        host.idle();
+        assert_eq!(
+            published(&host.broker.commands)
+                .iter()
+                .any(|i| i.reason == "invalid_extension_wire_budget_hint"),
+            succeeds
+        );
+    }
+}

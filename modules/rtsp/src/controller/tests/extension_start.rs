@@ -293,3 +293,45 @@ fn four_k_pyrowave_bandwidth_announcement_returns_200_and_reaches_play() {
         );
     }
 }
+
+#[test]
+fn prepared_wire_budget_respects_configured_link_and_administrator_limits() {
+    let mut record = extension_record(true);
+    record.extension_wire_budget_supported = true;
+    record.extension_wire_budget_hint = Some(super::super::record::WireBudgetHint {
+        attribute: "x-ss-video[0].pyrowaveLinkMbps".into(),
+        minimum: 1,
+        maximum: 400_000,
+        kilobits_per_unit: 800,
+    });
+    let mut announce = record.extension_announce.clone().unwrap();
+    announce.video.configured_bitrate_kbps = Some(1_500_000);
+    for (link, cap, expected) in [
+        ("2500", None, 1_500_000),
+        ("1000", None, 800_000),
+        ("2500", Some(80_000), 80_000),
+        ("bad", None, 100_000),
+    ] {
+        announce
+            .wire_attributes
+            .insert("x-ss-video[0].pyrowaveLinkMbps".into(), link.into());
+        record.config.max_bitrate_kbps = cap;
+        assert!(record.accept_extension_announce(&announce));
+        let payload = record.authenticated_start_payload(23).unwrap();
+        assert_eq!(
+            payload["configuration"]["extension_wire_bitrate_kbps"],
+            expected
+        );
+        assert_eq!(
+            payload["configuration"]["configuration"]["bitrate"],
+            cap.unwrap_or(100_000) * 1_000
+        );
+    }
+    record.extension_wire_budget_supported = false;
+    let payload = record.authenticated_start_payload(23).unwrap();
+    assert!(
+        payload["configuration"]
+            .get("extension_wire_bitrate_kbps")
+            .is_none()
+    );
+}
