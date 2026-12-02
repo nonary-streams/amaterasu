@@ -1,10 +1,10 @@
-/* Verify the independently declared Rust boundary against pinned upstream 0.6. */
+/* Verify the independently declared Rust boundary against pinned upstream 1.0. */
 #include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 #include <pyrowave.h>
-_Static_assert(PYROWAVE_API_VERSION_MAJOR == 0, "PyroWave ABI major changed");
-_Static_assert(PYROWAVE_API_VERSION_MINOR == 6, "PyroWave ABI minor changed");
+_Static_assert(PYROWAVE_API_VERSION_MAJOR == 1, "PyroWave ABI major changed");
+_Static_assert(PYROWAVE_API_VERSION_MINOR == 0, "PyroWave ABI minor changed");
 _Static_assert(PYROWAVE_API_VERSION_PATCH == 0, "PyroWave ABI patch changed");
 _Static_assert(sizeof(pyrowave_packet) == 2 * sizeof(size_t), "packet layout changed");
 _Static_assert(offsetof(pyrowave_encoder_create_info, width) == sizeof(void *), "encoder layout changed");

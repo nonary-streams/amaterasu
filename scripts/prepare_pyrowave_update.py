@@ -200,7 +200,7 @@ def prepare(root, tree, work):
         "bootstrap_revision": digest(root / "bootstrap.json"),
         "activation_policy_revision": digest(root / "package-activation-policy.json"),
         "replaced": replaced, "unchanged_components": len(manifest["components"]) - len(replaced),
-        "native_library_sha256": digest(tree / "native-deps/pyrowave/build/libpyrowave-shared.so.0.6.0")}
+        "native_library_sha256": digest(tree / "native-deps/pyrowave/build/libpyrowave-shared.so.1.0.0")}
     (work / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(json.dumps({"candidate": str(package), "digest": package_digest,
                       "replaced": len(replaced), "unchanged": metadata["unchanged_components"]}))
