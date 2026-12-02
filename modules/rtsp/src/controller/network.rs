@@ -359,14 +359,19 @@ impl Controller {
         let Some(mut record) = self.records.remove(&ticket) else {
             return;
         };
-        if reason == "response_complete" {
-            if record.revoke_after == Some(connection) {
-                record.revoke_after = None;
-                self.revoke_ticket(ticket);
-                if record.cleanup_confirmed {
-                    finish_record(&mut record);
-                }
+        if record.revoke_after == Some(connection) {
+            record.revoke_after = None;
+            if reason != "response_complete" {
+                record.report_network_refusal(reason);
             }
+            self.revoke_ticket(ticket);
+            if record.cleanup_confirmed {
+                finish_record(&mut record);
+            }
+            self.records.insert(ticket, record);
+            return;
+        }
+        if reason == "response_complete" {
             self.records.insert(ticket, record);
             return;
         }
@@ -381,12 +386,32 @@ impl Controller {
             .find(|job| {
                 job.ticket == ticket && job.network.is_some_and(|value| value.0 == connection)
             });
-        if let Some(job) = pending_mutation {
-            job.call.cancel();
+        let awaiting_teardown = if let Some(job) = pending_mutation {
             job.network = None;
+            if matches!(job.phase, Phase::Stop | Phase::Status) {
+                true
+            } else {
+                job.call.cancel();
+                false
+            }
+        } else {
+            false
+        };
+        // Each encrypted RTSP request has its own TCP connection. Losing a
+        // transaction after PLAY does not establish loss of the media session.
+        match record.state {
+            State::Playing | State::Closing | State::CleanupFailed => {
+                record.report_network_refusal(reason);
+                if awaiting_teardown {
+                    self.revoke_ticket(ticket);
+                }
+            }
+            State::Closed | State::Failed => {}
+            _ => {
+                record.close(Some("network_disconnected"));
+                self.revoke_ticket(ticket);
+            }
         }
-        record.close(Some("network_disconnected"));
-        self.revoke_ticket(ticket);
         self.records.insert(ticket, record);
     }
 }

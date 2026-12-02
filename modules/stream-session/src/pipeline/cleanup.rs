@@ -426,7 +426,12 @@ impl Pipeline {
                 true
             }
             _ => {
-                record.state = State::CleanupFailed;
+                let code = record.cleanup_error.unwrap_or("component_cleanup_failed");
+                record.fail_cleanup(
+                    super::lifecycle_issues::step_layer(job.step),
+                    &super::lifecycle_issues::step_label(job.step),
+                    code,
+                );
                 self.reply(record, job, send);
                 false
             }
@@ -471,17 +476,11 @@ impl Pipeline {
                 }
                 Err(code) => {
                     record.paused_display = Some(super::paused_display::Hold::Releasing);
-                    record.cleanup_error = Some(code);
-                    record.state = State::CleanupFailed;
-                    if let Some(operation) = record.config.rtsp_operation_id.as_deref() {
-                        use amaterasu_module_sdk::stream_lifecycle::{LifecycleLayer, StreamIssue};
-                        record.issues.push(StreamIssue::advisory(
-                            operation,
-                            LifecycleLayer::StreamSession,
-                            "persist_journal",
-                            code,
-                        ));
-                    }
+                    record.fail_cleanup(
+                        amaterasu_module_sdk::stream_lifecycle::LifecycleLayer::StreamSession,
+                        "persist_journal",
+                        code,
+                    );
                     self.reply(record, job, send);
                     return false;
                 }
@@ -499,18 +498,24 @@ impl Pipeline {
             job.step = Step::PersistJournal;
             return true;
         }
-        record.state = if clean {
+        if clean {
             record.cleanup_error = None;
             if !record.retains_paused_display() {
                 record.paused_display = None;
             }
-            record.outcome
+            record.state = record.outcome;
+            record.report_confirmed_cleanup();
         } else {
             if record.retains_paused_display() {
                 record.paused_display = Some(super::paused_display::Hold::Releasing);
             }
-            State::CleanupFailed
-        };
+            let code = record.cleanup_error.unwrap_or("cleanup_unconfirmed");
+            record.fail_cleanup(
+                amaterasu_module_sdk::stream_lifecycle::LifecycleLayer::StreamSession,
+                "cleanup",
+                code,
+            );
+        }
         self.reply(record, job, send);
         false
     }

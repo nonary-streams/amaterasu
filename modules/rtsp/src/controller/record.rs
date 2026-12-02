@@ -76,7 +76,7 @@ pub(super) struct Record {
     pub media_binds: Option<crate::model::MediaBinds>,
     pub expires: u64,
     pub next_status: u64,
-    pub observation_stale_at: u64,
+    pub observation_stale_at: Option<u64>,
     pub failure: Option<&'static str>,
     pub cleanup_error: Option<&'static str>,
     pub cleanup_retry_count: u8,

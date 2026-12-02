@@ -1,5 +1,6 @@
 use super::tests::{Endpoint, client, record};
 use super::*;
+use amaterasu_module_sdk::stream_lifecycle::{IssueDisposition, StreamReport};
 
 #[test]
 fn slow_queued_startup_observation_does_not_stop_the_playing_stream() {
@@ -39,11 +40,11 @@ fn slow_queued_startup_observation_does_not_stop_the_playing_stream() {
         controller.advance_job(&runtime, now);
     }
     assert!(controller.records[&5].state == State::Playing);
-    assert!(controller.records[&5].observation_stale_at >= 36_001);
+    assert!(controller.records[&5].observation_stale_at >= Some(36_001));
 }
 
 #[test]
-fn unavailable_observation_is_bounded_and_cannot_keep_a_stream_alive_forever() {
+fn stale_observation_warns_once_and_keeps_the_stream_playing() {
     let mut controller = Controller::new(Settings::default()).unwrap();
     let mut endpoint = Endpoint {
         verifier_pending: true,
@@ -60,10 +61,17 @@ fn unavailable_observation_is_bounded_and_cannot_keep_a_stream_alive_forever() {
     controller.schedule_background(OBSERVATION_STALE_MS - 1);
     assert!(controller.records[&5].state == State::Playing);
     controller.schedule_background(OBSERVATION_STALE_MS);
-    assert!(controller.records[&5].state == State::Closing);
-    assert_eq!(
-        controller.records[&5].failure,
-        Some("stream_observation_lost")
-    );
+    controller.schedule_work(OBSERVATION_STALE_MS * 2);
+    assert!(controller.records[&5].state == State::Playing);
+    assert_eq!(controller.records[&5].failure, None);
+    assert!(controller.retiring_jobs.is_empty());
+    assert!(!endpoint.commands.iter().any(|command| matches!(command,
+        Command::Request { payload, .. } if payload["action"] == "stop")));
     assert_eq!(controller.late_observations.len(), 1);
+    let record = controller.records.get_mut(&5).unwrap();
+    let reports: Vec<_> = record.issues.drain().collect();
+    assert!(matches!(&reports[..], [StreamReport::Issue(issue)]
+        if issue.operation == record.config.operation_id
+            && issue.code == "stream_observation_lost"
+            && issue.disposition == IssueDisposition::AdvisoryWarning));
 }

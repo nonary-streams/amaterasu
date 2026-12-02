@@ -571,6 +571,73 @@ fn rejected_resume_retains_application_and_releases_new_history() {
 }
 
 #[test]
+fn pre_transport_resume_refusal_commits_the_specific_display_failure() {
+    for (payload, reason) in [
+        (json!({"ok":false}), "display_snapshot_unavailable"),
+        (
+            json!({"ok":false,"code":"display_provider_unavailable"}),
+            "display_provider_unavailable",
+        ),
+    ] {
+        let now = Instant::now();
+        let mut controller = Controller::new(Some(config())).unwrap();
+        assert!(controller.launch(10, request(1), peer(1), now).is_none());
+        let record = controller.records.values_mut().next().unwrap();
+        record.application_launch = Some(42);
+        record.application_requested = true;
+        record.resumed = true;
+        record.lifecycle_session_target = serde_json::from_value(
+            json!({"kind":"session","host_epoch":"e","session_id":"s","generation":1}),
+        )
+        .ok();
+        record.stage = Stage::ConfirmDisplay;
+        let id = record.id;
+        let mut job = workflow::Job {
+            record: id,
+            phase: workflow::Phase::ConfirmDisplay,
+            call: call::Call::new(
+                "fixture.display/1",
+                json!({}),
+                "resume-display".into(),
+                5_000,
+            ),
+            deadline: now + Duration::from_secs(5),
+        };
+        let mut replies = Vec::new();
+        let mut send = |command| match command {
+            Command::Request { .. } => Ok(Response::Accepted { id: 42 }),
+            Command::TakeResult { .. } => Ok(Response::Result {
+                payload: payload.clone(),
+            }),
+            _ => Ok(Response::Ok),
+        };
+        for _ in 0..4 {
+            controller.advance(&mut job, now, &mut send, &mut replies);
+            if !replies.is_empty() {
+                break;
+            }
+            job = controller.job.take().expect("display request still pending");
+        }
+        controller.commit_stream_lifecycle(&mut |_| Ok(Response::Ok));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].1.status, 409);
+        let record = &controller.records[&id];
+        assert_eq!(record.state, State::Paused);
+        assert_eq!(record.application_launch, Some(42));
+        assert_eq!(record.rtsp_ticket, None);
+        let issue = controller
+            .lifecycle_snapshot(record)
+            .unwrap()
+            .root_cause
+            .unwrap()
+            .issue;
+        assert_eq!(issue.operation, record.rtsp_operation);
+        assert_eq!(issue.code, "resume_rejected");
+        assert_eq!(issue.reason, reason);
+    }
+}
+
+#[test]
 fn lost_resume_reply_before_stream_admission_retains_application() {
     let now = Instant::now();
     let mut controller = Controller::new(Some(config())).unwrap();

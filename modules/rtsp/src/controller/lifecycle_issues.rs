@@ -65,8 +65,6 @@ impl Cause<'static> {
         match reason {
             "dependency_unavailable"
             | "stream_failed"
-            | "stream_status_unavailable"
-            | "stream_observation_lost"
             | "invalid_prepare_response"
             | "display_lease_unverified"
             | "history_activity_unverified"
@@ -125,6 +123,36 @@ impl Record {
         ));
     }
 
+    #[track_caller]
+    pub(super) fn report_network_refusal(&mut self, code: &str) {
+        self.issues.push(
+            StreamIssue::advisory(
+                self.config.operation_id.clone(),
+                LifecycleLayer::Rtsp,
+                "network_request",
+                code,
+            )
+            .because(code),
+        );
+    }
+
+    /// A missed read says nothing about whether the owned media is still running.
+    #[track_caller]
+    pub(super) fn report_observation_lost(&mut self, reason: &str) {
+        if self.observation_stale_at.take().is_some() {
+            self.issues.push(
+                StreamIssue::advisory(
+                    self.config.operation_id.clone(),
+                    LifecycleLayer::Rtsp,
+                    "observe",
+                    "stream_observation_lost",
+                )
+                .because(reason)
+                .caused_by(LifecycleLayer::StreamSession),
+            );
+        }
+    }
+
     /// Record the failure that ended this ticket, while it was in its
     /// current state.
     #[track_caller]
@@ -149,7 +177,7 @@ impl Record {
         self.state = State::CleanupFailed;
         self.cleanup_error = Some(code);
         if !repeated {
-            let issue = StreamIssue::critical(
+            let issue = StreamIssue::advisory(
                 self.config.operation_id.clone(),
                 LifecycleLayer::Rtsp,
                 CLEANUP_PHASE,

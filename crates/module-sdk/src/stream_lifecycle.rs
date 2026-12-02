@@ -465,6 +465,13 @@ impl StreamIssueOutbox {
         self.issues.drain(..)
     }
 
+    /// Preserve queued reports when the record that owns them is retired.
+    pub fn transfer_to(&mut self, destination: &mut Self) {
+        for report in self.drain() {
+            destination.push_report(report);
+        }
+    }
+
     /// Publish queued issues in order. An invalid issue is discarded and
     /// counted; a failed publication stops the flush and keeps the rest for
     /// the next tick. Returns how many were published.

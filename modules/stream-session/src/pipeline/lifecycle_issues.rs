@@ -142,6 +142,69 @@ impl Record {
         }
         self.issues.push(issue);
     }
+
+    #[track_caller]
+    pub(super) fn report_cleanup_failure(
+        &mut self,
+        dependency: LifecycleLayer,
+        phase: &str,
+        code: &'static str,
+        reason: &str,
+    ) {
+        let Some(operation) = self.config.rtsp_operation_id.clone() else {
+            return;
+        };
+        let mut issue =
+            StreamIssue::advisory(operation, LifecycleLayer::StreamSession, phase, code)
+                .because(reason);
+        if dependency != LifecycleLayer::StreamSession {
+            issue = issue.caused_by(dependency);
+        }
+        self.issues.push(issue);
+        self.remember_cleanup_failure(code);
+    }
+
+    #[track_caller]
+    pub(super) fn fail_cleanup(
+        &mut self,
+        dependency: LifecycleLayer,
+        phase: &str,
+        code: &'static str,
+    ) {
+        if self.state != super::State::CleanupFailed || self.cleanup_error != Some(code) {
+            self.report_cleanup_failure(dependency, phase, "cleanup_failed", code);
+        }
+        self.cleanup_error = Some(code);
+        self.state = super::State::CleanupFailed;
+    }
+
+    fn remember_cleanup_failure(&mut self, code: &'static str) {
+        if !self.reported_cleanup_failures.contains(&code)
+            && self.reported_cleanup_failures.len() < 64
+        {
+            self.reported_cleanup_failures.push(code);
+        }
+    }
+
+    #[track_caller]
+    pub(super) fn report_confirmed_cleanup(&mut self) {
+        let Some(operation) = self.config.rtsp_operation_id.clone() else {
+            self.reported_cleanup_failures.clear();
+            return;
+        };
+        for code in self.reported_cleanup_failures.drain(..) {
+            self.issues.push(
+                StreamIssue::demoted(
+                    operation.clone(),
+                    LifecycleLayer::StreamSession,
+                    "cleanup",
+                    code,
+                    "cleanup_confirmed",
+                )
+                .because(code),
+            );
+        }
+    }
 }
 
 impl Pipeline {
@@ -154,6 +217,11 @@ impl Pipeline {
     /// Publish what each session recorded. A refused publication keeps the
     /// rest for the next tick; the outbox is bounded either way.
     pub(super) fn publish_stream_issues(&mut self, send: &mut Send<'_>) {
+        if !self.report_stream_issues {
+            self.retired_issues.drain().for_each(drop);
+        } else if let Err(error) = self.retired_issues.flush_with(&mut |command| send(command)) {
+            eprintln!("amaterasu session retired issue report failed error={error}");
+        }
         for record in self.records.values_mut() {
             if !self.report_stream_issues {
                 record.issues.drain().for_each(drop);

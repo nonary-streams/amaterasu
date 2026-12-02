@@ -3919,7 +3919,18 @@ fn pending_history_warning_does_not_block_stream_monitoring() {
     for _ in 0..8 {
         controller.poll(now, &mut |command| broker.send(command));
     }
-    assert_ne!(controller.records[&1].state, State::Ready);
+    let record = &controller.records[&1];
+    assert_eq!(record.state, State::Ready);
+    assert!(record.monitor_application_unavailable);
+    assert!(
+        controller
+            .lifecycle_snapshot(record)
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|entry| entry.issue.code == "stream_observation_lost"
+                && entry.issue.reason == "invalid_application_response")
+    );
 }
 
 #[test]
@@ -4776,7 +4787,7 @@ fn rtsp_cleanup_failure_still_stops_application_and_retains_failure() {
 }
 
 #[test]
-fn malformed_or_wrong_provider_identity_never_becomes_ready() {
+fn wrong_monitor_identity_preserves_the_already_ready_application() {
     let now = Instant::now();
     let mut controller = Controller::new(Some(config())).unwrap();
     let mut broker = Broker::default();
@@ -4785,7 +4796,9 @@ fn malformed_or_wrong_provider_identity_never_becomes_ready() {
     for _ in 0..4 {
         controller.poll(now, &mut |command| broker.send(command));
     }
-    assert_eq!(controller.current_game(&peer(1)), 0);
+    assert_eq!(controller.current_game(&peer(1)), 1);
+    assert!(!broker.actions().contains(&("amaterasu.rtsp/1", "close")));
+    assert!(!broker.actions().contains(&("amaterasu.launch/1", "stop")));
 }
 
 #[test]

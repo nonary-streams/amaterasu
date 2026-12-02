@@ -136,19 +136,25 @@ impl Job {
     #[track_caller]
     pub fn fail(&mut self, record: &mut Record, code: &'static str, now: u64) {
         eprintln!("amaterasu session failed step={:?} code={code}", self.step);
+        let cleanup_failure =
+            self.cleanup || (record.state == State::Stopping && record.outcome == State::Stopped);
         if code != "request_cancelled" {
-            record.report_failure(
-                super::lifecycle_issues::step_layer(self.step),
-                &super::lifecycle_issues::step_label(self.step),
-                code,
-            );
+            let dependency = super::lifecycle_issues::step_layer(self.step);
+            let phase = super::lifecycle_issues::step_label(self.step);
+            if cleanup_failure {
+                record.report_cleanup_failure(dependency, &phase, "cleanup_step_failed", code);
+            } else {
+                record.report_failure(dependency, &phase, code);
+            }
         }
-        record.error.get_or_insert(code);
-        record.outcome = if code == "request_cancelled" {
-            State::Cancelled
-        } else {
-            State::Failed
-        };
+        if !cleanup_failure {
+            record.error.get_or_insert(code);
+            record.outcome = if code == "request_cancelled" {
+                State::Cancelled
+            } else {
+                State::Failed
+            };
+        }
         record.history.stopping(code);
         record.state = State::Stopping;
         super::input::queue_rumble_zeros(record, now);

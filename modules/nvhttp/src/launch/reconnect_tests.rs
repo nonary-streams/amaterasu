@@ -97,7 +97,7 @@ fn reconnect_keeps_live_transport_when_selected_encoder_cannot_serve_hdr() {
 }
 
 #[test]
-fn delayed_queued_rtsp_status_retries_without_closing_the_transport_and_has_a_bound() {
+fn delayed_rtsp_status_preserves_transport_and_commits_one_advisory() {
     let (mut controller, _broker, now) = one_client_application();
     let id = *controller.records.keys().next().unwrap();
     let mut replies = Vec::new();
@@ -124,6 +124,7 @@ fn delayed_queued_rtsp_status_retries_without_closing_the_transport_and_has_a_bo
     };
     controller.advance(&mut job, now, &mut send, &mut replies);
     for tick in 0..4 {
+        job = controller.job.take().expect("status request still pending");
         controller.advance(
             &mut job,
             now + Duration::from_millis(5_100 + tick),
@@ -132,7 +133,12 @@ fn delayed_queued_rtsp_status_retries_without_closing_the_transport_and_has_a_bo
         );
     }
     assert!(controller.records[&id].state == State::Ready);
-    assert!(controller.records[&id].late_monitor_since.is_some());
+    assert!(controller.records[&id].monitor_rtsp_unavailable);
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, Command::Cancel { request: 100 }))
+    );
     assert!(!commands.iter().any(|command| matches!(command, Command::Request { payload, .. } if payload["action"] == "close")));
     assert!(controller.records[&id].uncertain.is_empty());
     let expiry = now + Duration::from_secs(36);
@@ -153,11 +159,89 @@ fn delayed_queued_rtsp_status_retries_without_closing_the_transport_and_has_a_bo
         &mut |_| panic!("expired unsubmitted read cannot dispatch"),
         &mut replies,
     );
-    // Settled cancellation feeds the same stale-read policy.
-    assert!(controller.records[&id].state == State::Stopping);
+    controller.commit_stream_lifecycle(&mut |_| Ok(Response::Ok));
+    let record = &controller.records[&id];
+    assert_eq!(record.state, State::Ready);
+    assert_eq!(record.failure, None);
+    assert_eq!(record.rtsp_ticket, Some(71));
     assert_eq!(
-        controller.records[&id].failure,
-        Some("stream_observation_lost")
+        workflow::next_phase(record),
+        workflow::Phase::MonitorApplication
+    );
+    let snapshot = controller.lifecycle_snapshot(record).unwrap();
+    assert!(snapshot.healthy);
+    assert!(matches!(&snapshot.warnings[..], [entry]
+        if entry.issue.code == "stream_observation_lost"
+            && entry.issue.operation == record.rtsp_operation));
+}
+
+#[test]
+fn malformed_monitor_replies_preserve_the_last_confirmed_state() {
+    let (mut controller, mut broker, now) = one_client_application();
+    let id = *controller.records.keys().next().unwrap();
+    let mut replies = Vec::new();
+    for (phase, payload) in [
+        (
+            workflow::Phase::MonitorApplication,
+            json!({"ok":true,"launch":{}}),
+        ),
+        (
+            workflow::Phase::MonitorRtsp,
+            json!({"ok":true,"ticket":72,"state":"failed"}),
+        ),
+    ] {
+        let job = workflow::Job {
+            record: id,
+            phase,
+            call: call::Call::new("fixture/1", json!({}), "monitor".into(), 5_000),
+            deadline: now + Duration::from_secs(5),
+        };
+        controller.consume(&job, payload, now, &mut replies);
+    }
+    controller.commit_stream_lifecycle(&mut |command| broker.send(command));
+    let record = &controller.records[&id];
+    assert_eq!(record.state, State::Ready);
+    assert_eq!(record.rtsp_ticket, Some(71));
+    assert!(!record.rtsp_stream_ending);
+    assert!(record.monitor_application_unavailable && record.monitor_rtsp_unavailable);
+    let snapshot = controller.lifecycle_snapshot(record).unwrap();
+    assert!(snapshot.healthy);
+    assert_eq!(
+        snapshot
+            .warnings
+            .iter()
+            .filter(|entry| entry.issue.code == "stream_observation_lost")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn monitored_rtsp_cleanup_failure_after_normal_stop_is_advisory() {
+    let (mut controller, mut broker, now) = one_client_application();
+    let id = *controller.records.keys().next().unwrap();
+    let mut payload = broker.transports[&71].clone();
+    payload["state"] = json!("cleanup_failed");
+    payload["cleanup_error"] = json!("invalid_stop_response");
+    let job = workflow::Job {
+        record: id,
+        phase: workflow::Phase::MonitorRtsp,
+        call: call::Call::new("fixture.rtsp/1", json!({}), "monitor".into(), 5_000),
+        deadline: now + Duration::from_secs(5),
+    };
+    controller.consume(&job, payload, now, &mut Vec::new());
+    controller.commit_stream_lifecycle(&mut |command| broker.send(command));
+    let record = &controller.records[&id];
+    assert_eq!(record.state, State::Stopping);
+    assert_eq!(record.rtsp_ticket, Some(71));
+    assert!(record.transport_only_cleanup);
+    let snapshot = controller.lifecycle_snapshot(record).unwrap();
+    assert!(snapshot.healthy);
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .any(|entry| entry.issue.code == "rtsp_cleanup_unconfirmed")
     );
 }
 

@@ -90,7 +90,8 @@ impl Pipeline {
                     && !record.shared_capture_attached
                     && !record.history.has_work()
             },
-            |id, record| {
+            |id, mut record| {
+                record.issues.transfer_to(&mut self.retired_issues);
                 if !record.state.terminal() || record.cleanup_error.is_some() {
                     eprintln!(
                         "stream session record dropped for capacity session={id} state={:?} \

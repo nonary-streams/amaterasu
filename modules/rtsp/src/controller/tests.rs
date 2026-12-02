@@ -1096,7 +1096,7 @@ pub(super) fn record(state: State) -> Record {
         media_binds: None,
         expires: 5_000,
         next_status: 5_000,
-        observation_stale_at: OBSERVATION_STALE_MS,
+        observation_stale_at: Some(OBSERVATION_STALE_MS),
         failure: None,
         cleanup_error: None,
         cleanup_retry_count: 0,
@@ -1812,7 +1812,7 @@ fn cancelled_parent_reaches_cleanup_failed_when_settlement_stays_unavailable() {
         media_binds: None,
         expires: 5_000,
         next_status: 5_000,
-        observation_stale_at: OBSERVATION_STALE_MS,
+        observation_stale_at: None,
         failure: None,
         cleanup_error: None,
         cleanup_retry_count: 0,
@@ -3860,7 +3860,7 @@ fn cancelled_unsubmitted_lifecycle_prepare_stops_only_the_prepared_native_sessio
 }
 
 #[test]
-fn disconnect_does_not_wait_for_an_inflight_background_status_before_stop() {
+fn closing_ticket_does_not_wait_for_an_inflight_background_status_before_stop() {
     for status in [
         None,
         Some(json!({"ok":true,"session":23,"state":"active","cleanup_error":null})),
@@ -3885,7 +3885,7 @@ fn disconnect_does_not_wait_for_an_inflight_background_status_before_stop() {
         controller.advance_job(&runtime, 1);
         assert!(endpoint.recovery_requests.contains_key(&701));
         controller.advance_job(&runtime, 2);
-        controller.disconnected(8, Some(5), "peer_disconnected");
+        controller.records.get_mut(&5).unwrap().close(None);
         for now in 3..=15 {
             controller.advance_shutdown_settlement(&runtime);
             controller.advance_work(&runtime, now);
@@ -3961,7 +3961,7 @@ fn detached_observation_capacity_leaves_room_for_every_playing_record() {
         controller.advance_job(&runtime, 2);
         let request = 701 + 2 * index as u64;
         endpoint.deny_settlement_requests.insert(request);
-        controller.disconnected(8, Some(ticket), "peer_disconnected");
+        controller.records.get_mut(&ticket).unwrap().close(None);
         controller.advance_job(&runtime, 3);
         assert_eq!(controller.shutdown_settlement.len(), index + 1);
         controller.schedule_work(4);

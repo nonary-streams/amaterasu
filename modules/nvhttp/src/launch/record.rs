@@ -269,7 +269,8 @@ pub struct Record {
     pub cancel_connection: Option<u64>,
     pub deadline: Instant,
     pub next_monitor: Instant,
-    pub late_monitor_since: Option<Instant>,
+    pub monitor_application_unavailable: bool,
+    pub monitor_rtsp_unavailable: bool,
     pub rtsp_stream_ending: bool,
     pub next_cleanup_poll: Instant,
     pub monitor_application_next: bool,
@@ -487,7 +488,8 @@ impl Record {
             cancel_connection: None,
             deadline,
             next_monitor: deadline,
-            late_monitor_since: None,
+            monitor_application_unavailable: false,
+            monitor_rtsp_unavailable: false,
             rtsp_stream_ending: false,
             next_cleanup_poll: deadline,
             monitor_application_next: true,
@@ -584,7 +586,10 @@ impl Record {
 
     #[track_caller]
     pub fn fail_cleanup(&mut self, error: &'static str) {
-        if error == "paused_display_release_unconfirmed" {
+        if matches!(
+            error,
+            "rtsp_cleanup_unconfirmed" | "paused_display_release_unconfirmed"
+        ) {
             // An unconfirmed stop is a cleanup outcome. Keep the ticket
             // fenced without recording a new cause of playback failure.
             self.record_cleanup_warning(error);
@@ -629,10 +634,9 @@ impl Record {
         self.cleanup_error = None;
     }
 
-    pub fn monitored(&mut self, now: Instant) {
-        self.late_monitor_since = None;
+    pub fn schedule_next_monitor(&mut self, phase: Phase, now: Instant) {
         self.next_monitor = now + MONITOR_INTERVAL;
-        self.monitor_application_next = !self.monitor_application_next;
+        self.monitor_application_next = phase == Phase::MonitorRtsp;
     }
 
     /// An explicit client or management request restores the automatic retry

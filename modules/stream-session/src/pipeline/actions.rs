@@ -617,10 +617,14 @@ impl Pipeline {
             // A failed or unconfirmed write requires authoritative journal
             // reconciliation. A retry must not fence a target held only in RAM,
             // or race a late write using a new operation identity.
-            record.state = State::CleanupFailed;
-            record
+            let code = record
                 .cleanup_error
-                .get_or_insert("lifecycle_journal_write_unconfirmed");
+                .unwrap_or("lifecycle_journal_write_unconfirmed");
+            record.fail_cleanup(
+                amaterasu_module_sdk::stream_lifecycle::LifecycleLayer::StreamSession,
+                "persist_journal",
+                code,
+            );
             self.journal_waiting_stops.insert(record.id);
             rpc::complete(send, request, record.response());
             return;
@@ -639,8 +643,11 @@ impl Pipeline {
             Ok(job) => job,
             Err(_) => {
                 self.journal.failed = true;
-                record.state = State::CleanupFailed;
-                record.cleanup_error = Some("lifecycle_journal_write_failed");
+                record.fail_cleanup(
+                    amaterasu_module_sdk::stream_lifecycle::LifecycleLayer::StreamSession,
+                    "persist_journal",
+                    "lifecycle_journal_write_failed",
+                );
                 rpc::complete(send, request, record.response());
                 return;
             }

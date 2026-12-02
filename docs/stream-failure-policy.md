@@ -122,3 +122,37 @@ case-by-case review before any further failure is demoted. In particular,
 optional audio/input fallback (streaming video-only or view-only when hardware
 devices are absent) remains gated by explicit user/session contracts unless
 opt-in fallback policy is configured.
+
+## Status observation and retirement review, 2026-12-01
+
+Codex reviewed `RTSP status_result`, `schedule_background`, `disconnected`,
+and `finish_cleanup_reply`, the NVHTTP monitor and pre-transport resume
+paths, and stream-session cleanup reporting and record eviction against the
+lifecycle store and the retirement and generation isolation contracts.
+
+- After PLAY, RTSP keeps the last confirmed stream state when a status reply
+  is late, lost, invalid, or belongs to another session. Its advisory uses the
+  ticket's launch operation. Read-only settlement retains its previous identity
+  and bound. NVHTTP commits its own status advisories and continues scheduling
+  both the RTSP and application monitors. Verified terminal state and startup
+  validation still follow their owned failure and cleanup paths.
+- An authenticated TEARDOWN still schedules Stop for the exact session. If its
+  TCP connection closes first, RTSP reports the lost transaction and lets the
+  owned Stop settle. When retirement is confirmed, failed reply preparation,
+  enqueue, or delivery produces an advisory while retaining the retirement
+  result. RTSP and stream-session keep incomplete cleanup visible and retain
+  exact ownership for retry. NVHTTP observes a cleanup-only failure as advisory.
+- Stream-session transfers pending typed reports on capacity eviction and
+  retries publication through the existing SDK topic. NVHTTP commits a rejected
+  resume against its own operation with the bounded provider reason or local
+  validation reason. The paused application remains available.
+- Source regressions exercise a stale or mismatched read with the playing
+  ticket retained, normal-stop reply loss before and after confirmed retirement,
+  publication retry after eviction, incomplete cleanup, and the exact resume
+  refusal reason. Installed-package and physical client playback are separate
+  checks.
+
+The main-branch port uses its existing SDK queue format and reports the older
+stream-session cleanup transitions through the same typed advisory path. The
+SDK, NVHTTP, RTSP, and stream-session library suites passed 1,737 enabled tests
+against this port.

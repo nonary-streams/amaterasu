@@ -72,7 +72,6 @@ const AUTOMATIC_CLEANUP_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_secs(1), Duration::from_secs(5)];
 const AUTOMATIC_CLEANUP_RETRY_BUDGET: Duration = Duration::from_secs(12);
 const MONITOR_INTERVAL: Duration = Duration::from_millis(250);
-const MONITOR_STALE_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VideoEncryptionPolicySnapshot {
@@ -1847,7 +1846,8 @@ impl Controller {
             record.rtsp_operation = operation;
             record.authenticated_client_disconnected = false;
             record.rtsp_stream_ending = false;
-            record.late_monitor_since = None;
+            record.monitor_application_unavailable = false;
+            record.monitor_rtsp_unavailable = false;
             record.rtsp_closing_deadline = None;
             record.stop_application_after_stream_retirement = false;
             record.revoked = false;

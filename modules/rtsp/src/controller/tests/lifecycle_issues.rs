@@ -180,6 +180,35 @@ fn a_stream_session_failure_is_reported_as_rtsps_reaction_once() {
 }
 
 #[test]
+fn invalid_observation_reports_without_stopping_the_owned_session() {
+    let mut controller = Controller::new(Settings::default()).unwrap();
+    controller.enable_stream_issue_reports();
+    let mut endpoint = Endpoint::default();
+    let runtime = client(&mut endpoint);
+    let mut record = launch_owned_record("launch-invalid-status");
+    for now in [10, 11] {
+        let job = status_job(&record);
+        controller.status_result(
+            &mut record,
+            job,
+            &json!({"ok":true,"session":24,"state":"failed"}),
+            now,
+            &runtime,
+        );
+    }
+    assert_eq!(record.state, State::Playing);
+    assert_eq!(record.failure, None);
+    assert_eq!(record.next_status, 11 + STATUS_INTERVAL_MS);
+    controller.records.insert(record.id, record);
+    assert!(controller.job.is_none());
+    let reports = publish(&mut controller);
+    assert!(matches!(&issues(&reports)[..], [issue]
+        if issue.operation == "launch-invalid-status"
+            && issue.reason == "invalid_status_response"
+            && issue.disposition == IssueDisposition::AdvisoryWarning));
+}
+
+#[test]
 fn an_unconfirmed_cleanup_is_reported_once_per_code() {
     let mut controller = Controller::new(Settings::default()).unwrap();
     controller.enable_stream_issue_reports();
@@ -192,6 +221,11 @@ fn an_unconfirmed_cleanup_is_reported_once_per_code() {
 
     let reports = publish(&mut controller);
     let issues = issues(&reports);
+    assert!(
+        issues
+            .iter()
+            .all(|issue| issue.disposition == IssueDisposition::AdvisoryWarning)
+    );
     let codes: Vec<_> = issues
         .iter()
         .map(|issue| (issue.phase.as_str(), issue.code.as_str(), issue.caused_by))
@@ -238,4 +272,77 @@ fn a_cancelled_request_is_the_callers_decision_and_not_reported() {
     record.close(Some("request_cancelled"));
     controller.records.insert(record.id, record);
     assert!(publish(&mut controller).is_empty());
+}
+
+#[test]
+fn lost_teardown_reply_preserves_confirmed_normal_stop() {
+    let mut controller = Controller::new(Settings::default()).unwrap();
+    controller.enable_stream_issue_reports();
+    let mut record = launch_owned_record("launch-7");
+    record.close(None);
+    record.cleanup_confirmed = true;
+    record.revoke_after = Some(7);
+    let ticket = record.id;
+    controller.records.insert(ticket, record);
+
+    controller.disconnected(7, Some(ticket), "tcp_write_failed");
+
+    let record = &controller.records[&ticket];
+    assert_eq!(record.state, State::Closed);
+    assert_eq!(record.revoke_after, None);
+    assert_eq!(record.failure, None);
+    let reports = publish(&mut controller);
+    let issues = issues(&reports);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code, "tcp_write_failed");
+    assert_eq!(issues[0].disposition, IssueDisposition::AdvisoryWarning);
+}
+
+#[test]
+fn teardown_reply_failure_during_or_after_stop_keeps_normal_retirement() {
+    for disconnect_before_stop_completes in [true, false] {
+        let mut controller = Controller::new(Settings::default()).unwrap();
+        controller.enable_stream_issue_reports();
+        let mut record = launch_owned_record("launch-teardown");
+        record.config.profile.bitrate_kbps = 20_000;
+        record.config.profile.packet_size = 1_392;
+        record.config.profile.packet_ms = 5;
+        record.config.profile.encrypt_video = false;
+        record.config.profile.encrypt_audio = false;
+        let (mut negotiation, play) = pending_play(&record);
+        negotiation.complete(record.id, play, true).unwrap();
+        record.negotiation = Some(negotiation);
+        let ticket = record.id;
+        controller.records.insert(ticket, record);
+        controller.handle_network(7, ticket, request(Method::Teardown, "/", 8, true), 0);
+        assert_eq!(controller.records[&ticket].state, State::Closing);
+        if disconnect_before_stop_completes {
+            controller.disconnected(7, Some(ticket), "peer_closed");
+            assert!(controller.job.as_ref().unwrap().network.is_none());
+        }
+        let mut endpoint = Endpoint {
+            verifier_reply: Some(json!({"ok":true,"session":23,"state":"stopped"})),
+            ..Default::default()
+        };
+        let runtime = client(&mut endpoint);
+        for now in 1..=5 {
+            controller.advance_work(&runtime, now);
+        }
+        let record = &controller.records[&ticket];
+        assert_eq!(record.state, State::Closed);
+        assert!(record.cleanup_confirmed);
+        assert_eq!(record.failure, None);
+        assert!(endpoint.commands.iter().any(|command| matches!(command,
+            Command::Request { payload, .. } if payload["action"] == "stop")));
+        let reports = publish(&mut controller);
+        let expected = if disconnect_before_stop_completes {
+            "peer_closed"
+        } else {
+            "teardown_reply_unavailable"
+        };
+        assert!(matches!(&issues(&reports)[..], [issue]
+            if issue.operation == "launch-teardown"
+                && issue.code == expected
+                && issue.disposition == IssueDisposition::AdvisoryWarning));
+    }
 }

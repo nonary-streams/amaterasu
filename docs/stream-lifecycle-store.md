@@ -113,6 +113,12 @@ store; warnings it relays for history were reported by their module.
 - A history release that will not be retried is an advisory issue on its
   stream.
 
+- RTSP and NVHTTP record unavailable or invalid status observations as
+  advisories on the original stream operation and keep monitoring the last
+  confirmed state. A confirmed owner state drives the normal cleanup workflow.
+- Incomplete cleanup is advisory and keeps the exact retirement obligation
+  open. Stream-session reports recovery separately after retirement is proven.
+
 ## Reading it
 
 `POST /v1/nvhttp/launch_status` returns, for the selected launch,
@@ -140,6 +146,9 @@ Events are notifications. If NVHTTP's subscription falls behind, the open
 streams are marked `audit_gap` instead of presenting a partial record as
 complete; the reporters' log lines (`stream.lifecycle.*`) remain the complete
 record. The store keeps the last 32 streams.
+
+Stream-session transfers unpublished reports from evicted records to its
+bounded module outbox. Publication retries carry the original operation.
 
 Not yet reporting: capture-vkms is a standalone workspace pinned to the
 published `amaterasu-sdk` revision, which predates this module; its failures

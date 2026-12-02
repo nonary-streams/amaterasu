@@ -511,7 +511,7 @@ impl Controller {
         if valid && replied {
             record.state = State::Playing;
             record.expires = u64::MAX;
-            record.observation_stale_at = now.saturating_add(OBSERVATION_STALE_MS);
+            record.observation_stale_at = Some(now.saturating_add(OBSERVATION_STALE_MS));
             record.next_status = now.saturating_add(STATUS_INTERVAL_MS);
         } else {
             // A refused start is stream-session's verdict; a reply RTSP could
@@ -552,18 +552,25 @@ impl Controller {
         runtime: &RuntimeClient,
     ) {
         let state = stream_state(payload);
-        if response_session(payload) != record.session || payload["ok"] != true || state.is_none() {
-            record.close(Some("stream_status_unavailable"));
-            if job.network.is_some() || job.caller.is_some() {
+        if response_session(payload) != record.session
+            || payload["ok"] != true
+            || state.is_none()
+            || (matches!(
+                state,
+                Some("preparing" | "prepared" | "armed" | "starting" | "active")
+            ) && !payload["cleanup_error"].is_null())
+        {
+            if job.phase == Phase::Observe && record.state == State::Playing {
+                record.report_observation_lost("invalid_status_response");
+                record.next_status = now.saturating_add(STATUS_INTERVAL_MS);
+            } else {
                 record.fail_cleanup("invalid_status_response");
                 complete_caller(record, job.caller, runtime);
-            } else {
-                self.schedule_stop(record, None, now);
             }
             return;
         }
         record.stream_state = state.map(str::to_owned);
-        record.observation_stale_at = now.saturating_add(OBSERVATION_STALE_MS);
+        record.observation_stale_at = Some(now.saturating_add(OBSERVATION_STALE_MS));
         if confirm_terminal(record, payload) {
             record.authenticated_disconnect_reason =
                 authenticated_disconnect_reason(record, payload);
@@ -605,14 +612,10 @@ impl Controller {
                 .negotiation
                 .as_mut()
                 .and_then(|negotiation| negotiation.complete(record.id, action_ticket, true).ok());
-            if let Some(reply) = reply {
-                if self.reply_bytes(connection, &reply) {
-                    record.revoke_after = Some(connection);
-                } else {
-                    self.revoke_ticket(record.id);
-                    finish_record(record);
-                }
+            if reply.is_some_and(|reply| self.reply_bytes(connection, &reply)) {
+                record.revoke_after = Some(connection);
             } else {
+                record.report_network_refusal("teardown_reply_unavailable");
                 self.revoke_ticket(record.id);
                 finish_record(record);
             }
@@ -632,10 +635,12 @@ impl Controller {
         code: &'static str,
         runtime: &RuntimeClient,
     ) {
-        record.close_with_cause(
-            Some("dependency_unavailable"),
-            Some(Cause::of_phase(job.phase)),
-        );
+        if !matches!(record.state, State::Closing | State::CleanupFailed) {
+            record.close_with_cause(
+                Some("dependency_unavailable"),
+                Some(Cause::of_phase(job.phase)),
+            );
+        }
         record.fail_cleanup(code);
         record.uncertain_phase = Some(job.phase);
         record.uncertain = Some(job.call);
@@ -657,8 +662,12 @@ impl Controller {
 
     pub(super) fn schedule_background(&mut self, now: u64) {
         for record in self.records.values_mut() {
-            if record.state == State::Playing && now >= record.observation_stale_at {
-                record.close(Some("stream_observation_lost"));
+            if record.state == State::Playing
+                && record
+                    .observation_stale_at
+                    .is_some_and(|deadline| now >= deadline)
+            {
+                record.report_observation_lost("status_read_stale");
             }
         }
         if let Some(ticket) = self

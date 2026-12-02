@@ -983,23 +983,7 @@ impl Controller {
             return;
         }
         if job.phase.routine_monitor() && record.state != State::Stopping {
-            // A late observation is not evidence of failed resources. Keep
-            // retrying the same monitor phase within a bounded grace window.
-            if record.late_monitor_since.is_none() {
-                eprintln!(
-                    "amaterasu launch observation late; retaining transport within bounded grace"
-                );
-            }
-            let lost_since = *record.late_monitor_since.get_or_insert(now);
-            if now.saturating_duration_since(lost_since) < super::MONITOR_STALE_LIMIT {
-                record.next_monitor = now + MONITOR_INTERVAL;
-                return;
-            }
-            if job.phase == Phase::MonitorRtsp && record.lifecycle_session_target.is_some() {
-                record.request_monitored_transport_cleanup(Some("stream_observation_lost"), now);
-            } else {
-                record.request_cleanup(Some("stream_observation_lost"), now);
-            }
+            defer_monitor(record, job.phase, "status_read_unavailable", now);
         }
         if record.state == State::Stopping {
             // A cleanup verification is read again on a later pass, until the
@@ -1786,8 +1770,15 @@ impl Controller {
             return;
         }
         if job.phase == Phase::MonitorApplication
-            && application_response(&self.records[&job.record], &payload)
-                .is_ok_and(|(_, state, healthy)| state != "active" || !healthy)
+            && self.records[&job.record].state != State::Stopping
+            && application_response(&self.records[&job.record], &payload).is_ok_and(
+                |(_, state, _)| {
+                    matches!(
+                        state,
+                        "stopping" | "stopped" | "failed" | "cancelled" | "cleanup_failed"
+                    )
+                },
+            )
         {
             self.end_application_group(job.record, now);
             return;
@@ -1811,7 +1802,8 @@ impl Controller {
         if record.state == State::Stopping
             && matches!(
                 job.phase,
-                Phase::MonitorRtsp
+                Phase::MonitorApplication
+                    | Phase::MonitorRtsp
                     | Phase::VerifyPaused
                     | Phase::VerifyResumeSession
                     | Phase::VerifyResumeApplication
@@ -2387,33 +2379,44 @@ impl Controller {
                 Err(code) => fail_record(record, code, now),
             },
             Phase::MonitorApplication => match application_response(record, &payload) {
-                Ok((_, "active", true)) => record.monitored(now),
-                Ok(_) => {
-                    log_monitor_problem(logger.as_ref(), job.phase, "unhealthy");
-                    record.request_cleanup(Some("application_ended"), now)
+                Ok((_, "active", true)) => {
+                    record.monitor_application_unavailable = false;
+                    record.schedule_next_monitor(job.phase, now);
                 }
-                Err(code) => {
-                    log_monitor_problem(logger.as_ref(), job.phase, "invalid_response");
-                    fail_record(record, code, now)
+                Err(code @ "launch_not_found") if payload["ok"] == false => {
+                    fail_record(record, code, now);
                 }
+                Err(code) => defer_monitor(record, job.phase, code, now),
+                Ok(_) => defer_monitor(record, job.phase, "invalid_application_response", now),
             },
             Phase::MonitorRtsp => {
-                record.rtsp_stream_ending = payload["state"] == "closing"
-                    || matches!(
-                        payload["stream_state"].as_str(),
-                        Some("stopping" | "stopped" | "failed" | "cancelled" | "cleanup_failed")
-                    );
-                match rtsp_response(record, &payload) {
+                let status = rtsp_response(record, &payload).and_then(|status| match status {
+                    (_, _, "preparing", _) | (_, _, "ready" | "arming" | "playing", false) => {
+                        Err("invalid_rtsp_response")
+                    }
+                    _ => Ok(status),
+                });
+                if status.is_ok() {
+                    record.monitor_rtsp_unavailable = false;
+                    record.rtsp_stream_ending = payload["state"] == "closing"
+                        || matches!(
+                            payload["stream_state"].as_str(),
+                            Some(
+                                "stopping" | "stopped" | "failed" | "cancelled" | "cleanup_failed"
+                            )
+                        );
+                }
+                match status {
                     Ok((_, _, "ready" | "arming" | "playing", true)) => {
                         record.rtsp_closing_deadline = None;
-                        record.monitored(now);
+                        record.schedule_next_monitor(job.phase, now);
                     }
                     Ok((_, _, "closing", true)) => {
                         let closing_deadline = record.cleanup_deadline(now);
                         let deadline =
                             *record.rtsp_closing_deadline.get_or_insert(closing_deadline);
                         if now < deadline {
-                            record.monitored(now);
+                            record.schedule_next_monitor(job.phase, now);
                         } else if record.lifecycle_session_target.is_some() {
                             record.request_monitored_transport_cleanup(None, now);
                         } else {
@@ -2465,6 +2468,18 @@ impl Controller {
                             record.deadline = now + INITIAL_DEADLINE;
                         }
                     }
+                    Ok((_, _, state @ ("closed" | "cleanup_failed"), _))
+                        if payload["failure"].is_null() =>
+                    {
+                        if state == "cleanup_failed" {
+                            record.record_cleanup_warning("rtsp_cleanup_unconfirmed");
+                        }
+                        if record.lifecycle_session_target.is_some() {
+                            record.request_monitored_transport_cleanup(None, now);
+                        } else {
+                            record.request_cleanup(None, now);
+                        }
+                    }
                     Ok(_) => {
                         log_monitor_problem(logger.as_ref(), job.phase, "unhealthy");
                         if record.lifecycle_session_target.is_some() {
@@ -2473,14 +2488,14 @@ impl Controller {
                             record.request_cleanup(Some("stream_ended"), now);
                         }
                     }
-                    Err(code) => {
-                        log_monitor_problem(logger.as_ref(), job.phase, "invalid_response");
+                    Err(code @ "ticket_not_found") if payload["ok"] == false => {
                         if record.lifecycle_session_target.is_some() {
                             record.request_monitored_transport_cleanup(Some(code), now);
                         } else {
                             fail_record(record, code, now);
                         }
                     }
+                    Err(code) => defer_monitor(record, job.phase, code, now),
                 }
             }
             Phase::StopRtsp | Phase::VerifyRtspStopped => {
@@ -4243,6 +4258,36 @@ fn fail_record(record: &mut Record, code: &'static str, now: Instant) {
 }
 
 #[track_caller]
+fn defer_monitor(record: &mut Record, phase: Phase, reason: &str, now: Instant) {
+    let (unavailable, label, dependency) = match phase {
+        Phase::MonitorApplication => (
+            &mut record.monitor_application_unavailable,
+            "monitor_application",
+            LifecycleLayer::Application,
+        ),
+        Phase::MonitorRtsp => (
+            &mut record.monitor_rtsp_unavailable,
+            "monitor_rtsp",
+            LifecycleLayer::Rtsp,
+        ),
+        _ => unreachable!("only active status monitors are deferred"),
+    };
+    if !std::mem::replace(unavailable, true) {
+        record.issues.push(
+            StreamIssue::advisory(
+                record.rtsp_operation.clone(),
+                LifecycleLayer::Nvhttp,
+                label,
+                "stream_observation_lost",
+            )
+            .because(reason)
+            .caused_by(dependency),
+        );
+    }
+    record.schedule_next_monitor(phase, now);
+}
+
+#[track_caller]
 fn fail_before_resume_stream(
     record: &mut Record,
     code: &'static str,
@@ -4255,7 +4300,7 @@ fn fail_before_resume_stream(
         && record.rtsp_ticket.is_none()
         && record.state == State::Starting
     {
-        reject_resume(record, replies);
+        reject_resume_because(record, code, replies);
     } else {
         fail_record(record, code, now);
     }
@@ -4263,7 +4308,19 @@ fn fail_before_resume_stream(
 
 #[track_caller]
 pub(super) fn reject_resume(record: &mut Record, replies: &mut Vec<(u64, Reply)>) {
-    record.record_failure("resume_rejected");
+    reject_resume_because(record, "resume_rejected", replies);
+}
+
+#[track_caller]
+fn reject_resume_because(record: &mut Record, reason: &str, replies: &mut Vec<(u64, Reply)>) {
+    let provider_reason = record
+        .failure_context
+        .as_ref()
+        .and_then(|context| context.provider_code.clone());
+    record.record_failure_because(
+        "resume_rejected",
+        provider_reason.as_deref().unwrap_or(reason),
+    );
     record.resume_abandoned = false;
     if let Some(connection) = record.launch_connection.take() {
         replies.push((

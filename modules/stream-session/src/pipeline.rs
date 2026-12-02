@@ -141,6 +141,7 @@ fn input_job_due(record: &Record) -> bool {
 pub struct Pipeline {
     /// Publish recorded stream issues to the launch owner.
     report_stream_issues: bool,
+    retired_issues: amaterasu_module_sdk::stream_lifecycle::StreamIssueOutbox,
     settings: Settings,
     service: String,
     records: BTreeMap<u64, Record>,
@@ -183,6 +184,7 @@ impl Pipeline {
         settings.providers.validate_for_owner(&service)?;
         Ok(Self {
             report_stream_issues: false,
+            retired_issues: Default::default(),
             settings,
             service,
             records: BTreeMap::new(),

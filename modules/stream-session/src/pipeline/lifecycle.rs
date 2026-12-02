@@ -24,8 +24,11 @@ impl Pipeline {
                 // No broker request was issued, so there is no late write to
                 // fence. Retire the expired workflow without claiming one.
                 if job.cleanup {
-                    record.cleanup_error = Some("cleanup_deadline");
-                    record.state = State::CleanupFailed;
+                    record.fail_cleanup(
+                        super::lifecycle_issues::step_layer(job.step),
+                        &super::lifecycle_issues::step_label(job.step),
+                        "cleanup_deadline",
+                    );
                     self.reply(record, job, send);
                     return false;
                 }
@@ -44,8 +47,11 @@ impl Pipeline {
             }
             self.journal.failed = true;
             self.recovery_blocked = true;
-            record.cleanup_error = Some("lifecycle_journal_write_unconfirmed");
-            record.state = State::CleanupFailed;
+            record.fail_cleanup(
+                super::lifecycle_issues::step_layer(job.step),
+                &super::lifecycle_issues::step_label(job.step),
+                "lifecycle_journal_write_unconfirmed",
+            );
             self.reply(record, job, send);
             // Keep this separately from any uncertain dependent operation,
             // while releasing the workflow so status/stop remain available.
@@ -103,8 +109,11 @@ impl Pipeline {
                     record.uncertain = Some(pending);
                     record.uncertain_step = Some(job.step);
                 }
-                record.cleanup_error = Some("cleanup_deadline");
-                record.state = State::CleanupFailed;
+                record.fail_cleanup(
+                    super::lifecycle_issues::step_layer(job.step),
+                    &super::lifecycle_issues::step_label(job.step),
+                    "cleanup_deadline",
+                );
                 self.reply(record, job, send);
                 return false;
             }
@@ -138,8 +147,11 @@ impl Pipeline {
                         self.retain_uncertain_journal(record, job, pending, now);
                         self.journal.failed = true;
                         self.recovery_blocked = true;
-                        record.cleanup_error = Some("lifecycle_journal_write_unconfirmed");
-                        record.state = State::CleanupFailed;
+                        record.fail_cleanup(
+                            super::lifecycle_issues::step_layer(job.step),
+                            &super::lifecycle_issues::step_label(job.step),
+                            "lifecycle_journal_write_unconfirmed",
+                        );
                         self.reply(record, job, send);
                         return false;
                     }
@@ -173,8 +185,11 @@ impl Pipeline {
                     record.uncertain_step = Some(job.step);
                     record.plane = None;
                     record.audio_recovery_needed = false;
-                    record.cleanup_error = Some("request_cancellation_unconfirmed");
-                    record.state = State::CleanupFailed;
+                    record.fail_cleanup(
+                        super::lifecycle_issues::step_layer(job.step),
+                        &super::lifecycle_issues::step_label(job.step),
+                        "request_cancellation_unconfirmed",
+                    );
                     self.reply(record, job, send);
                     return false;
                 }
@@ -265,16 +280,22 @@ impl Pipeline {
                             self.retain_uncertain_journal(record, job, pending, now);
                             self.journal.failed = true;
                             self.recovery_blocked = true;
-                            record.cleanup_error = Some("lifecycle_journal_write_unconfirmed");
-                            record.state = State::CleanupFailed;
+                            record.fail_cleanup(
+                                super::lifecycle_issues::step_layer(job.step),
+                                &super::lifecycle_issues::step_label(job.step),
+                                "lifecycle_journal_write_unconfirmed",
+                            );
                             self.reply(record, job, send);
                             return false;
                         }
                         self.journal.failed = true;
                         self.recovery_blocked = true;
                         if job.cleanup {
-                            record.cleanup_error = Some("lifecycle_journal_write_failed");
-                            record.state = State::CleanupFailed;
+                            record.fail_cleanup(
+                                super::lifecycle_issues::step_layer(job.step),
+                                &super::lifecycle_issues::step_label(job.step),
+                                "lifecycle_journal_write_failed",
+                            );
                             self.reply(record, job, send);
                             return false;
                         }
@@ -370,8 +391,11 @@ impl Pipeline {
                 Ok(transferred) => transferred,
                 Err(()) => {
                     self.journal_waiting_stops.insert(record.id);
-                    record.cleanup_error = Some("lifecycle_journal_write_unconfirmed");
-                    record.state = State::CleanupFailed;
+                    record.fail_cleanup(
+                        super::lifecycle_issues::step_layer(job.step),
+                        &super::lifecycle_issues::step_label(job.step),
+                        "lifecycle_journal_write_unconfirmed",
+                    );
                     self.reply(record, job, send);
                     return false;
                 }
@@ -553,8 +577,11 @@ impl Pipeline {
             if job.cleanup {
                 self.journal_waiting_stops.insert(record.id);
             }
-            record.cleanup_error = Some("lifecycle_journal_write_unconfirmed");
-            record.state = State::CleanupFailed;
+            record.fail_cleanup(
+                super::lifecycle_issues::step_layer(job.step),
+                &super::lifecycle_issues::step_label(job.step),
+                "lifecycle_journal_write_unconfirmed",
+            );
             self.reply(record, job, send);
             return false;
         }
@@ -2075,12 +2102,16 @@ impl Pipeline {
         now: u64,
         send: &mut Send<'_>,
     ) -> bool {
-        record.cleanup_error = Some("lifecycle_journal_write_failed");
         if job.cleanup {
-            record.state = State::CleanupFailed;
+            record.fail_cleanup(
+                amaterasu_module_sdk::stream_lifecycle::LifecycleLayer::StreamSession,
+                "persist_journal",
+                "lifecycle_journal_write_failed",
+            );
             self.reply(record, job, send);
             return false;
         }
+        record.cleanup_error = Some("lifecycle_journal_write_failed");
         job.fail(record, "lifecycle_journal_write_failed", now);
         true
     }

@@ -163,3 +163,110 @@ fn unavailable_optional_extension_is_a_warning_and_prepare_succeeds() {
         }
     }
 }
+
+#[test]
+fn capacity_eviction_retries_unpublished_reports_for_the_original_operation() {
+    let mut pipeline = Harness::new().pipeline;
+    pipeline.enable_stream_issue_reports();
+    for id in 1..=super::super::admission::MAX_RECORDS as u64 {
+        let mut record = record_for((id == 1).then_some("launch-evicted"));
+        record.id = id;
+        record.state = State::Failed;
+        if id == 1 {
+            record.report_failure(LifecycleLayer::EncodeVideo, "start", "video_stream_closed");
+        }
+        pipeline.records.insert(id, record);
+    }
+    pipeline.publish_stream_issues(&mut |command| match command {
+        Command::Publish { payload, .. } if payload["kind"] == "issue" => {
+            Err("publication unavailable".into())
+        }
+        Command::Publish { .. } => Ok(Response::Ok),
+        _ => panic!("unexpected lifecycle command: {command:?}"),
+    });
+    pipeline.keep_session_capacity();
+    assert!(!pipeline.records.contains_key(&1));
+    assert_eq!(pipeline.retired_issues.len(), 1);
+    let mut commands = Vec::new();
+    pipeline.publish_stream_issues(&mut |command| {
+        commands.push(command);
+        Ok(Response::Ok)
+    });
+    assert_eq!(commands.len(), 1, "only publication should be retried");
+    assert!(matches!(&published(&commands)[..], [issue]
+        if issue.operation == "launch-evicted"
+            && issue.code == "video_stream_closed"
+            && issue.disposition == IssueDisposition::CriticalFailure));
+}
+
+#[test]
+fn failed_cleanup_is_reported_and_demoted_only_after_confirmed_retry() {
+    let mut host = Harness::new();
+    let id = host.response(1, prepare())["session"].as_u64().unwrap();
+    assert_eq!(host.response(2, start(id))["state"], "active");
+    host.pipeline
+        .records
+        .get_mut(&id)
+        .unwrap()
+        .config
+        .rtsp_operation_id = Some("launch-cleanup".into());
+    host.pipeline.enable_stream_issue_reports();
+    host.broker.fail_close = Some(Resource::AudioCapture.service());
+    assert_eq!(
+        host.response(3, json!({"action":"stop", "session":id}))["state"],
+        "cleanup_failed"
+    );
+    host.tick();
+    let before = published(&host.broker.commands);
+    assert!(
+        before
+            .iter()
+            .all(|issue| issue.disposition != IssueDisposition::CriticalFailure)
+    );
+    let failure = before
+        .iter()
+        .find(|issue| {
+            issue.operation == "launch-cleanup"
+                && issue.disposition == IssueDisposition::AdvisoryWarning
+        })
+        .expect("cleanup failure reported")
+        .code
+        .clone();
+    assert!(!before.iter().any(
+        |issue| issue.code == failure && issue.disposition == IssueDisposition::DemotedWarning
+    ));
+    host.broker.fail_close = None;
+    assert_eq!(
+        host.response(4, json!({"action":"stop", "session":id}))["state"],
+        "stopped"
+    );
+    host.tick();
+    let after = published(&host.broker.commands);
+    assert!(
+        after.iter().any(|issue| issue.code == failure
+            && issue.disposition == IssueDisposition::DemotedWarning
+            && issue.fallback.as_deref() == Some("cleanup_confirmed")),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn cleanup_recovery_cannot_erase_an_earlier_start_failure_with_the_same_provider_code() {
+    use amaterasu_module_sdk::stream_lifecycle::StreamLifecycleStore;
+    let mut record = record_for(Some("launch-7"));
+    record.report_failure(LifecycleLayer::Audio, "prepare", "dependency_rejected");
+    let mut job = Job::new(42, None, Step::Close(Resource::AudioCapture), 100);
+    job.cleanup = true;
+    job.fail(&mut record, "dependency_rejected", 0);
+    record.report_confirmed_cleanup();
+    let mut store = StreamLifecycleStore::new();
+    store.open("launch-7");
+    for report in record.issues.drain() {
+        if let StreamReport::Issue(issue) = report {
+            store.commit("amaterasu.stream-session", issue);
+        }
+    }
+    let root = store.stream("launch-7").unwrap().root_cause().unwrap();
+    assert_eq!(root.issue.code, "dependency_rejected");
+    assert_eq!(root.issue.phase, "prepare");
+}
